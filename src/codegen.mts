@@ -2,18 +2,32 @@ import type { CoreTerm } from "./ast.mts";
 import type { CheckedProgram } from "./check.mts";
 import type { GlobalEntry, GlobalEnumDef, GlobalEnv, GlobalFnDef } from "./nbe.mts";
 
-// Runtime proof tokens are tracked in an unexported WeakMap keyed by a per-function
-// fresh Symbol so two modules defining functions with the same name cannot forge tokens.
-const issuedProofs = new WeakMap<object, symbol>();
+// Runtime proof tokens are tracked in an unexported WeakMap keyed by both the
+// function Symbol and the checked data arguments so tokens cannot be replayed across args.
+const issuedProofs = new WeakMap<
+  object,
+  { readonly fnKey: symbol; readonly dataArgs: ReadonlyArray<unknown> }
+>();
 
-function mintProofToken(fnKey: symbol): object {
+function mintProofToken(fnKey: symbol, dataArgs: ReadonlyArray<unknown>): object {
   const token = Object.freeze({ __owlProofFor: fnKey.description ?? "fn" });
-  issuedProofs.set(token, fnKey);
+  issuedProofs.set(token, { fnKey, dataArgs: [...dataArgs] });
   return token;
 }
 
-function isValidProofToken(token: unknown, fnKey: symbol): boolean {
-  return typeof token === "object" && token !== null && issuedProofs.get(token) === fnKey;
+function isValidProofToken(
+  token: unknown,
+  fnKey: symbol,
+  dataArgs: ReadonlyArray<unknown>,
+): boolean {
+  if (typeof token !== "object" || token === null) {
+    return false;
+  }
+  const entry = issuedProofs.get(token);
+  if (!entry || entry.fnKey !== fnKey || entry.dataArgs.length !== dataArgs.length) {
+    return false;
+  }
+  return entry.dataArgs.every((arg, i) => deepEqual(arg, dataArgs[i]));
 }
 
 function deepEqual(a: unknown, b: unknown): boolean {
@@ -67,7 +81,11 @@ function evalRuntime(
     case "EnumType":
     case "EqType":
     case "Refl":
+      return undefined;
     case "Proof":
+      if (term.kind === "Absurd") {
+        throw new Error("Runtime error: unreachable absurd branch executed");
+      }
       return undefined;
     case "Lit":
       switch (term.lit.tag) {
@@ -253,14 +271,14 @@ function buildRuntimeFn(
         dataIdx += 1;
       }
     }
-    return mintProofToken(fnKey);
+    return mintProofToken(fnKey, dataArgs);
   };
 
   const mainFn = (...allArgs: unknown[]): unknown => {
     const dataCount = dataParamIndices.length;
     const dataArgs = allArgs.slice(0, dataCount);
     const prfToken = allArgs[dataCount];
-    if (!isValidProofToken(prfToken, fnKey)) {
+    if (!isValidProofToken(prfToken, fnKey, dataArgs)) {
       throw new Error(
         `[Owl Runtime Guard] Invalid or missing proof token for '${def.name}'. Call '${def.name}.check(...)' or '${def.name}.try(...)' first.`,
       );

@@ -165,7 +165,8 @@ const BUILTIN_COMPLETIONS: ReadonlyArray<OwlCompletionItem> = [
   { label: "import", kind: "keyword", detail: "Import declarations from another .hoo module" },
   { label: "use", kind: "keyword", detail: "Bring injected module declarations into scope" },
   { label: "type", kind: "keyword", detail: "Define a type alias or record type" },
-  { label: "enum", kind: "keyword", detail: "Define an algebraic enum type" },
+  { label: "enum", kind: "keyword", detail: "Define an algebraic enum / inductive type" },
+  { label: "inductive", kind: "keyword", detail: "Define a recursive or parametric inductive type" },
   { label: "fn", kind: "keyword", detail: "Define a verified pure function" },
   { label: "law", kind: "keyword", detail: "Declare a mathematical law / invariant" },
   { label: "match", kind: "keyword", detail: "Exhaustive dependent pattern match" },
@@ -238,11 +239,19 @@ export function completeHoo(
             const gEnum = checked.globals.get(targetType.enumName);
             const enumDef = gEnum?.tag === "Enum" ? gEnum : checked.enumDefs.get(targetType.enumName);
             if (enumDef) {
+              const typeEnv =
+                targetType.typeArgs.length === enumDef.params.length
+                  ? targetType.typeArgs
+                  : enumDef.params.map((p, idx) =>
+                      ({ tag: "VNeutral", ty: { tag: "VSort", level: 1 }, neu: { tag: "NVar", level: idx, debugName: p.name } }) as const,
+                    );
+              const envDepth = typeEnv === targetType.typeArgs ? 0 : enumDef.params.length;
+              const envNames = typeEnv === targetType.typeArgs ? [] : enumDef.params.map((p) => p.name);
               return enumDef.variants
                 .filter((v) => v.name.startsWith(prefix))
                 .map((v) => {
                   const fieldsStr = v.fields
-                    .map((f) => `${f.name}: ${prettyValue(0, evalCore([], checked.globals, f.ty), [])}`)
+                    .map((f) => `${f.name}: ${prettyValue(envDepth, evalCore(typeEnv, checked.globals, f.ty), envNames)}`)
                     .join(", ");
                   const detail =
                     v.fields.length === 0

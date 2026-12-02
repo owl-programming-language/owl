@@ -55,6 +55,12 @@ function renderValueType(
     }
     case "VEnumType": {
       if (exportedSet.has(val.enumName)) {
+        if (val.typeArgs.length > 0) {
+          const renderedArgs = val.typeArgs.map((a) =>
+            renderValueType(a, localTypeNames, exportedSet, globals, enumDefs, depth),
+          );
+          return `${val.enumName}<${renderedArgs.join(", ")}>`;
+        }
         return val.enumName;
       }
       const ed = enumDefs.get(val.enumName);
@@ -65,7 +71,7 @@ function renderValueType(
             return `{ readonly tag: ${JSON.stringify(v.name)} }`;
           }
           const fParts = v.fields.map((f) => {
-            const ft = evalCore([], globals, f.ty);
+            const ft = evalCore(val.typeArgs, globals, f.ty);
             return `readonly ${f.name}: ${renderValueType(ft, localTypeNames, exportedSet, globals, enumDefs, depth)}`;
           });
           return `{ readonly tag: ${JSON.stringify(v.name)}; ${fParts.join("; ")} }`;
@@ -107,6 +113,12 @@ function renderCoreType(
     }
   }
   if (term.tag === "EnumType" && exportedSet.has(term.enumName)) {
+    if (term.typeArgs && term.typeArgs.length > 0) {
+      const renderedArgs = term.typeArgs.map((a) =>
+        renderCoreType(a, env, localTypeNames, exportedSet, globals, enumDefs),
+      );
+      return `${term.enumName}<${renderedArgs.join(", ")}>`;
+    }
     return term.enumName;
   }
   if (term.tag === "RecordType") {
@@ -152,28 +164,47 @@ export function generateHooDts(meta: OwlModuleMeta, hooFilePath: string): string
       lines.push(`export type ${name} = ${rendered};`);
       lines.push("");
     } else if (entry.tag === "Enum") {
-      typeEntries.push({ name });
+      if (entry.params.length === 0) {
+        typeEntries.push({ name });
+      }
       valueExportNames.push(name);
+      const enumEnv: Value[] = [];
+      const enumLocalTypeNames = new Map<number, string>();
+      const enumTpNames: string[] = [];
+      for (let i = 0; i < entry.params.length; i++) {
+        const tp = `T${i}`;
+        enumTpNames.push(tp);
+        enumLocalTypeNames.set(i, tp);
+        enumEnv.push(makeNeutralVar(i, tp, { tag: "VSort", level: 1 }));
+      }
+      const tpClause = enumTpNames.length > 0 ? `<${enumTpNames.join(", ")}>` : "";
+
       const unionMembers = entry.variants.map((v) => {
         if (v.fields.length === 0) {
           return `{ readonly tag: ${JSON.stringify(v.name)} }`;
         }
         const fParts = v.fields.map((f) => {
-          const tsTy = renderCoreType(f.ty, [], new Map(), exportedSet, checked.globals, checked.enumDefs);
+          const tsTy = renderCoreType(f.ty, enumEnv, enumLocalTypeNames, exportedSet, checked.globals, checked.enumDefs);
           return `readonly ${f.name}: ${tsTy}`;
         });
         return `{ readonly tag: ${JSON.stringify(v.name)}; ${fParts.join("; ")} }`;
       });
-      lines.push(`export type ${name} = ${unionMembers.join(" | ")};`);
+      lines.push(`export type ${name}${tpClause} = ${unionMembers.join(" | ")};`);
       const ctorProps = entry.variants.map((v) => {
         if (v.fields.length === 0) {
           return `  readonly ${v.name}: { readonly tag: ${JSON.stringify(v.name)} };`;
         }
-        const args = v.fields.map((f) => {
-          const tsTy = renderCoreType(f.ty, [], new Map(), exportedSet, checked.globals, checked.enumDefs);
-          return `${f.name}: ${tsTy}`;
-        });
-        return `  readonly ${v.name}: (${args.join(", ")}) => Extract<${name}, { readonly tag: ${JSON.stringify(v.name)} }>;`;
+        const renderedFields = v.fields.map((f) => ({
+          name: f.name,
+          tsTy: renderCoreType(f.ty, enumEnv, enumLocalTypeNames, exportedSet, checked.globals, checked.enumDefs),
+        }));
+        const argsStr = renderedFields.map((rf) => `${rf.name}: ${rf.tsTy}`).join(", ");
+        const usedTps = enumTpNames.filter((tp) =>
+          renderedFields.some((rf) => new RegExp(`\\b${tp}\\b`).test(rf.tsTy)),
+        );
+        const ctorTp = usedTps.length > 0 ? `<${usedTps.join(", ")}>` : "";
+        const retStruct = `{ readonly tag: ${JSON.stringify(v.name)}; ${renderedFields.map((rf) => `readonly ${rf.name}: ${rf.tsTy}`).join("; ")} }`;
+        return `  readonly ${v.name}: ${ctorTp}(${argsStr}) => ${retStruct};`;
       });
       lines.push(`export declare const ${name}: {\n${ctorProps.join("\n")}\n};`);
       lines.push("");

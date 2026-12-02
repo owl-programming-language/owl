@@ -242,39 +242,72 @@ type TakeLeadingIdent<S extends string> =
 // 3. Owl Type Resolution -> TypeScript Types
 // ============================================================================
 
+type HasNoIdentBreak<S extends string> =
+  S extends "" ? false :
+  S extends `${string} ${string}` ? false :
+  S extends `${string}(${string}` ? false :
+  S extends `${string})${string}` ? false :
+  S extends `${string}{${string}` ? false :
+  S extends `${string}}${string}` ? false :
+  S extends `${string}:${string}` ? false :
+  S extends `${string};${string}` ? false :
+  S extends `${string},${string}` ? false :
+  true;
+
+type UppercaseAscii =
+  | "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J" | "K" | "L" | "M"
+  | "N" | "O" | "P" | "Q" | "R" | "S" | "T" | "U" | "V" | "W" | "X" | "Y" | "Z";
+
+type LastDotSegment<S extends string> =
+  S extends `${string}.${infer Rest}` ? LastDotSegment<Rest> : S;
+
+type StartsWithUpper<S extends string> =
+  S extends `${infer C}${string}` ? (C extends UppercaseAscii ? true : false) : false;
+
+type IsParameterizedDataType<S extends string, GenNames extends string> =
+  Trim<S> extends `${infer Head}(${string})`
+    ? Trim<Head> extends GenNames
+      ? true
+      : StartsWithUpper<LastDotSegment<Trim<Head>>>
+    : false;
+
 type ResolveRecordFields<
   Fields extends ReadonlyArray<string>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = {
   readonly [Item in Fields[number] as Item extends `${infer K}:${string}` ? Trim<K> : never]:
-    Item extends `${string}:${infer V}` ? ResolveType<Trim<V>, TMap, Deps> : never;
+    Item extends `${string}:${infer V}` ? ResolveType<Trim<V>, TMap, Deps, GenNames> : never;
 };
 
 type ResolveArrow<
   S extends string,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = S extends `(${infer ArgsStr}) -> ${infer RetStr}`
-  ? (...args: ResolveParamTypesList<SplitTopCommas<ArgsStr>, TMap, Deps>) => ResolveType<Trim<RetStr>, TMap, Deps>
+  ? (...args: ResolveParamTypesList<SplitTopCommas<ArgsStr>, TMap, Deps, GenNames>) => ResolveType<Trim<RetStr>, TMap, Deps, GenNames>
   : S extends `${infer Dom} -> ${infer Cod}`
-    ? (arg: ResolveType<Trim<Dom>, TMap, Deps>) => ResolveType<Trim<Cod>, TMap, Deps>
+    ? (arg: ResolveType<Trim<Dom>, TMap, Deps, GenNames>) => ResolveType<Trim<Cod>, TMap, Deps, GenNames>
     : unknown;
 
 type ResolveParamTypesList<
   Items extends ReadonlyArray<string>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = Items extends readonly [infer Head extends string, ...infer Tail extends ReadonlyArray<string>]
   ? Head extends `${string}:${infer TyStr}`
-    ? [ResolveType<Trim<TyStr>, TMap, Deps>, ...ResolveParamTypesList<Tail, TMap, Deps>]
-    : [ResolveType<Trim<Head>, TMap, Deps>, ...ResolveParamTypesList<Tail, TMap, Deps>]
+    ? [ResolveType<Trim<TyStr>, TMap, Deps, GenNames>, ...ResolveParamTypesList<Tail, TMap, Deps, GenNames>]
+    : [ResolveType<Trim<Head>, TMap, Deps, GenNames>, ...ResolveParamTypesList<Tail, TMap, Deps, GenNames>]
   : [];
 
 type ResolveType<
   Raw extends string,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown> = {},
+  GenNames extends string = never,
 > = Trim<Raw> extends infer T extends string
   ? T extends "Nat" | "Int" ? bigint
   : T extends "Bool" ? boolean
@@ -283,8 +316,9 @@ type ResolveType<
   : T extends "Prop" | "Type" | `Type(${string})` ? unknown
   : T extends keyof TMap ? TMap[T]
   : T extends `${infer ModName}.${infer TypeName}` ? LookupDepType<Deps, Trim<ModName>, Trim<TypeName>>
-  : T extends `{${infer Inner}}` ? ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps>
-  : T extends `${string}->${string}` ? ResolveArrow<T, TMap, Deps>
+  : T extends `{${infer Inner}}` ? ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps, GenNames>
+  : T extends `${string}->${string}` ? ResolveArrow<T, TMap, Deps, GenNames>
+  : IsParameterizedDataType<T, GenNames> extends true ? { readonly tag: string; readonly [k: string]: any }
   : unknown
   : unknown;
 
@@ -296,46 +330,51 @@ type ParseVariantFields<
   Fields extends ReadonlyArray<string>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = {
   readonly [Item in Fields[number] as Item extends `${infer K}:${string}` ? Trim<K> : "value"]:
-    Item extends `${string}:${infer V}` ? ResolveType<Trim<V>, TMap, Deps> : ResolveType<Trim<Item>, TMap, Deps>;
+    Item extends `${string}:${infer V}` ? ResolveType<Trim<V>, TMap, Deps, GenNames> : ResolveType<Trim<Item>, TMap, Deps, GenNames>;
 };
 
 type VariantUnionMember<
   VStr extends string,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = Trim<VStr> extends `${infer VName}(${infer FStr})`
-  ? { readonly tag: Trim<VName> } & ParseVariantFields<SplitTopCommas<FStr>, TMap, Deps>
+  ? { readonly tag: Trim<VName> } & ParseVariantFields<SplitTopCommas<FStr>, TMap, Deps, GenNames>
   : { readonly tag: Trim<VStr> };
 
 type EnumUnion<
   Variants extends ReadonlyArray<string>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = Variants extends readonly [infer H extends string, ...infer T extends ReadonlyArray<string>]
-  ? VariantUnionMember<H, TMap, Deps> | EnumUnion<T, TMap, Deps>
+  ? VariantUnionMember<H, TMap, Deps, GenNames> | EnumUnion<T, TMap, Deps, GenNames>
   : never;
 
 type VariantCtorArgs<
   Fields extends ReadonlyArray<string>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = Fields extends readonly [infer H extends string, ...infer T extends ReadonlyArray<string>]
   ? H extends `${infer _K}:${infer V}`
-    ? [ResolveType<Trim<V>, TMap, Deps>, ...VariantCtorArgs<T, TMap, Deps>]
-    : [ResolveType<Trim<H>, TMap, Deps>, ...VariantCtorArgs<T, TMap, Deps>]
+    ? [ResolveType<Trim<V>, TMap, Deps, GenNames>, ...VariantCtorArgs<T, TMap, Deps, GenNames>]
+    : [ResolveType<Trim<H>, TMap, Deps, GenNames>, ...VariantCtorArgs<T, TMap, Deps, GenNames>]
   : [];
 
 type EnumCtorNamespace<
   Variants extends ReadonlyArray<string>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = {
   readonly [VStr in Variants[number] as Trim<VStr> extends `${infer VName}(${string})`
     ? Trim<VName>
     : Trim<VStr>]: Trim<VStr> extends `${infer VName}(${infer FStr})`
-    ? (...args: VariantCtorArgs<SplitTopCommas<FStr>, TMap, Deps>) => VariantUnionMember<VStr, TMap, Deps>
+    ? (...args: VariantCtorArgs<SplitTopCommas<FStr>, TMap, Deps, GenNames>) => VariantUnionMember<VStr, TMap, Deps, GenNames>
     : { readonly tag: Trim<VStr> };
 };
 
@@ -360,7 +399,7 @@ type HasInequalityOrLogic<T extends string> =
   StripArrows<T> extends `${string}>${string}` ? true :
   false;
 
-type IsProofAnnotation<T extends string> =
+type IsProofAnnotation<T extends string, GenNames extends string = never> =
   HasInequalityOrLogic<T> extends true
     ? true
     : T extends `${string}->${string}`
@@ -368,22 +407,25 @@ type IsProofAnnotation<T extends string> =
       : Trim<T> extends `${infer Head}(${string})`
         ? Trim<Head> extends ""
           ? false
-          : true
+          : IsParameterizedDataType<T, GenNames> extends true
+            ? false
+            : true
         : false;
 
 type ClassifyParams<
   Items extends ReadonlyArray<string>,
+  GenNames extends string = never,
   TypeParamNames extends ReadonlyArray<string> = [],
   DataParams extends ReadonlyArray<{ readonly name: string; readonly ty: string }> = [],
   HasProof extends boolean = false,
 > = Items extends readonly [infer H extends string, ...infer T extends ReadonlyArray<string>]
   ? H extends `${infer PName}:${infer PTy}`
     ? IsTypeUniverse<Trim<PTy>> extends true
-      ? ClassifyParams<T, [...TypeParamNames, Trim<PName>], DataParams, HasProof>
-      : IsProofAnnotation<Trim<PTy>> extends true
-        ? ClassifyParams<T, TypeParamNames, DataParams, true>
-        : ClassifyParams<T, TypeParamNames, [...DataParams, { readonly name: Trim<PName>; readonly ty: Trim<PTy> }], HasProof>
-    : ClassifyParams<T, TypeParamNames, DataParams, HasProof>
+      ? ClassifyParams<T, GenNames, [...TypeParamNames, Trim<PName>], DataParams, HasProof>
+      : IsProofAnnotation<Trim<PTy>, GenNames> extends true
+        ? ClassifyParams<T, GenNames, TypeParamNames, DataParams, true>
+        : ClassifyParams<T, GenNames, TypeParamNames, [...DataParams, { readonly name: Trim<PName>; readonly ty: Trim<PTy> }], HasProof>
+    : ClassifyParams<T, GenNames, TypeParamNames, DataParams, HasProof>
   : {
       readonly typeParams: TypeParamNames;
       readonly dataParams: DataParams;
@@ -394,11 +436,12 @@ type BuildDataTuple<
   Params extends ReadonlyArray<{ readonly name: string; readonly ty: string }>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
+  GenNames extends string = never,
 > = Params extends readonly [
   infer H extends { readonly name: string; readonly ty: string },
   ...infer T extends ReadonlyArray<{ readonly name: string; readonly ty: string }>,
 ]
-  ? [ResolveType<H["ty"], TMap, Deps>, ...BuildDataTuple<T, TMap, Deps>]
+  ? [ResolveType<H["ty"], TMap, Deps, GenNames>, ...BuildDataTuple<T, TMap, Deps, GenNames>]
   : [];
 
 type BuildFnExport<
@@ -411,22 +454,62 @@ type BuildFnExport<
   RetStr extends string,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
-> = Classified["typeParams"] extends readonly [infer TP0 extends string]
-  ? <T0>(
-      ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0> & Record<TP0, T0>, Deps>
-    ) => ResolveType<RetStr, Omit<TMap, TP0> & Record<TP0, T0>, Deps>
-  : Classified["typeParams"] extends readonly [infer TP0 extends string, infer TP1 extends string]
-    ? <T0, T1>(
-        ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps>
-      ) => ResolveType<RetStr, Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps>
-    : Classified["hasProof"] extends true
-      ? ((
-          ...args: [...BuildDataTuple<Classified["dataParams"], TMap, Deps>, prf: OwlProof<FnName>]
-        ) => ResolveType<RetStr, TMap, Deps>) & {
-          readonly check: (...args: BuildDataTuple<Classified["dataParams"], TMap, Deps>) => OwlProof<FnName> | null;
-          readonly try: (...args: BuildDataTuple<Classified["dataParams"], TMap, Deps>) => ResolveType<RetStr, TMap, Deps> | null;
+  GenNames extends string = never,
+> = Classified["hasProof"] extends true
+  ? Classified["typeParams"] extends readonly [infer TP0 extends string]
+    ? (<T0>(
+        ...args: [...BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0> & Record<TP0, T0>, Deps, GenNames>, prf: OwlProof<FnName>]
+      ) => ResolveType<RetStr, Omit<TMap, TP0> & Record<TP0, T0>, Deps, GenNames>) & {
+        readonly check: <T0>(
+          ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0> & Record<TP0, T0>, Deps, GenNames>
+        ) => OwlProof<FnName> | null;
+        readonly try: <T0>(
+          ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0> & Record<TP0, T0>, Deps, GenNames>
+        ) => ResolveType<RetStr, Omit<TMap, TP0> & Record<TP0, T0>, Deps, GenNames> | null;
+      }
+    : Classified["typeParams"] extends readonly [infer TP0 extends string, infer TP1 extends string]
+      ? (<T0, T1>(
+          ...args: [
+            ...BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps, GenNames>,
+            prf: OwlProof<FnName>,
+          ]
+        ) => ResolveType<RetStr, Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps, GenNames>) & {
+          readonly check: <T0, T1>(
+            ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps, GenNames>
+          ) => OwlProof<FnName> | null;
+          readonly try: <T0, T1>(
+            ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps, GenNames>
+          ) => ResolveType<RetStr, Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps, GenNames> | null;
         }
-      : (...args: BuildDataTuple<Classified["dataParams"], TMap, Deps>) => ResolveType<RetStr, TMap, Deps>;
+      : ((
+          ...args: [...BuildDataTuple<Classified["dataParams"], TMap, Deps, GenNames>, prf: OwlProof<FnName>]
+        ) => ResolveType<RetStr, TMap, Deps, GenNames>) & {
+          readonly check: (...args: BuildDataTuple<Classified["dataParams"], TMap, Deps, GenNames>) => OwlProof<FnName> | null;
+          readonly try: (...args: BuildDataTuple<Classified["dataParams"], TMap, Deps, GenNames>) => ResolveType<RetStr, TMap, Deps, GenNames> | null;
+        }
+  : Classified["typeParams"] extends readonly [infer TP0 extends string]
+    ? <T0>(
+        ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0> & Record<TP0, T0>, Deps, GenNames>
+      ) => ResolveType<RetStr, Omit<TMap, TP0> & Record<TP0, T0>, Deps, GenNames>
+    : Classified["typeParams"] extends readonly [infer TP0 extends string, infer TP1 extends string]
+      ? <T0, T1>(
+          ...args: BuildDataTuple<Classified["dataParams"], Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps, GenNames>
+        ) => ResolveType<RetStr, Omit<TMap, TP0 | TP1> & Record<TP0, T0> & Record<TP1, T1>, Deps, GenNames>
+      : Classified["typeParams"] extends readonly [infer TP0 extends string, infer TP1 extends string, infer TP2 extends string]
+        ? <T0, T1, T2>(
+            ...args: BuildDataTuple<
+              Classified["dataParams"],
+              Omit<TMap, TP0 | TP1 | TP2> & Record<TP0, T0> & Record<TP1, T1> & Record<TP2, T2>,
+              Deps,
+              GenNames
+            >
+          ) => ResolveType<
+            RetStr,
+            Omit<TMap, TP0 | TP1 | TP2> & Record<TP0, T0> & Record<TP1, T1> & Record<TP2, T2>,
+            Deps,
+            GenNames
+          >
+        : (...args: BuildDataTuple<Classified["dataParams"], TMap, Deps, GenNames>) => ResolveType<RetStr, TMap, Deps, GenNames>;
 
 // ============================================================================
 // 6. Top-Level Declaration Scanner
@@ -440,20 +523,81 @@ type ExtractReturnType<S extends string> =
     ? [Trim<Ret>, After]
     : never;
 
+type ParseEnumLikeDecl<
+  Header extends string,
+  AfterBrace extends string,
+  Deps extends Record<string, unknown>,
+  TMap extends Record<string, unknown>,
+  Exports extends Record<string, unknown>,
+  GenNames extends string,
+> = Trim<Header> extends `${infer Name}(${string})`
+  ? HasNoIdentBreak<Trim<Name>> extends true
+    ? SkipBraceBlock<AfterBrace> extends [string, infer Rest extends string]
+      ? ParseDecls<Rest, Deps, TMap, Exports & Record<Trim<Name>, Record<string, any>>, GenNames | Trim<Name>>
+      : Exports & { readonly $types: TMap }
+    : Exports & { readonly $types: TMap }
+  : HasNoIdentBreak<Trim<Header>> extends true
+    ? SkipBraceBlock<AfterBrace> extends [infer VariantsStr extends string, infer Rest extends string]
+      ? ParseDecls<
+          Rest,
+          Deps,
+          TMap & Record<Trim<Header>, EnumUnion<SplitTopCommas<VariantsStr>, TMap, Deps, GenNames>>,
+          Exports & Record<Trim<Header>, EnumCtorNamespace<SplitTopCommas<VariantsStr>, TMap, Deps, GenNames>>,
+          GenNames
+        >
+      : Exports & { readonly $types: TMap }
+    : Exports & { readonly $types: TMap };
+
+type ParseFnTail<
+  FnName extends string,
+  RawParams extends ReadonlyArray<string>,
+  AfterLParen extends string,
+  Deps extends Record<string, unknown>,
+  TMap extends Record<string, unknown>,
+  Exports extends Record<string, unknown>,
+  GenNames extends string,
+> = TakeParenBlock<AfterLParen> extends [infer ParamsStr extends string, infer AfterRParen extends string]
+  ? Trim<AfterRParen> extends `-> ${infer AfterArrow}`
+    ? ExtractReturnType<AfterArrow> extends [infer RetStr extends string, infer AfterBodyOpen extends string]
+      ? SkipBraceBlock<AfterBodyOpen> extends [string, infer Rest extends string]
+        ? ParseDecls<
+            Rest,
+            Deps,
+            TMap,
+            Exports &
+              Record<
+                FnName,
+                BuildFnExport<
+                  FnName,
+                  ClassifyParams<[...RawParams, ...SplitTopCommas<ParamsStr>], GenNames>,
+                  RetStr,
+                  TMap,
+                  Deps,
+                  GenNames
+                >
+              >,
+            GenNames
+          >
+        : Exports & { readonly $types: TMap }
+      : Exports & { readonly $types: TMap }
+    : Exports & { readonly $types: TMap }
+  : Exports & { readonly $types: TMap };
+
 type ParseDecls<
   S extends string,
   Deps extends Record<string, unknown> = {},
   TMap extends Record<string, unknown> = {},
   Exports extends Record<string, unknown> = {},
+  GenNames extends string = never,
 > = SkipLeadingSemis<S> extends infer C extends string
   ? C extends ""
     ? Exports & { readonly $types: TMap }
     : C extends `import ${string}{${infer After}`
       ? SkipBraceBlock<After> extends [string, infer AfterClose extends string]
         ? Trim<AfterClose> extends `from "${string}"${infer Rest}`
-          ? ParseDecls<Rest, Deps, TMap, Exports>
+          ? ParseDecls<Rest, Deps, TMap, Exports, GenNames>
           : Trim<AfterClose> extends `from '${string}'${infer Rest}`
-            ? ParseDecls<Rest, Deps, TMap, Exports>
+            ? ParseDecls<Rest, Deps, TMap, Exports, GenNames>
             : Exports & { readonly $types: TMap }
         : Exports & { readonly $types: TMap }
     : C extends `use ${infer ModName}.${infer AfterDot}`
@@ -463,7 +607,8 @@ type ParseDecls<
               Rest,
               Deps,
               TMap & ResolveUseItemRecord<SplitTopCommas<ItemsStr>, LookupDepTypes<Deps, Trim<ModName>>>,
-              Exports
+              Exports,
+              GenNames
             >
           : Exports & { readonly $types: TMap }
         : TakeLeadingIdent<AfterDot> extends [infer Orig extends string, infer Rest1 extends string]
@@ -477,14 +622,16 @@ type ParseDecls<
                       Rest2,
                       Deps,
                       TMap & Record<Alias, LookupDepType<Deps, Trim<ModName>, Orig>>,
-                      Exports
+                      Exports,
+                      GenNames
                     >
                 : Exports & { readonly $types: TMap }
               : ParseDecls<
                   Rest1,
                   Deps,
                   TMap & Record<Orig, LookupDepType<Deps, Trim<ModName>, Orig>>,
-                  Exports
+                  Exports,
+                  GenNames
                 >
           : Exports & { readonly $types: TMap }
     : C extends `type ${infer Name} = {${infer After}`
@@ -492,53 +639,38 @@ type ParseDecls<
         ? ParseDecls<
             Rest,
             Deps,
-            TMap & Record<Trim<Name>, ResolveRecordFields<SplitTopCommas<FieldsStr>, TMap, Deps>>,
-            Exports
+            TMap & Record<Trim<Name>, ResolveRecordFields<SplitTopCommas<FieldsStr>, TMap, Deps, GenNames>>,
+            Exports,
+            GenNames
           >
         : Exports & { readonly $types: TMap }
-      : C extends `enum ${infer Name} {${infer After}`
-        ? SkipBraceBlock<After> extends [infer VariantsStr extends string, infer Rest extends string]
-          ? ParseDecls<
-              Rest,
-              Deps,
-              TMap & Record<Trim<Name>, EnumUnion<SplitTopCommas<VariantsStr>, TMap, Deps>>,
-              Exports & Record<Trim<Name>, EnumCtorNamespace<SplitTopCommas<VariantsStr>, TMap, Deps>>
-            >
+    : C extends `enum ${infer Header}{${infer After}`
+      ? ParseEnumLikeDecl<Header, After, Deps, TMap, Exports, GenNames>
+    : C extends `inductive ${infer Header}{${infer After}`
+      ? ParseEnumLikeDecl<Header, After, Deps, TMap, Exports, GenNames>
+    : C extends `fn ${infer RawHead}(${infer AfterLParen}`
+      ? Trim<RawHead> extends `${infer Name}{${infer ImplBrace}`
+        ? ImplBrace extends `${infer ImplParamsStr}}`
+          ? HasNoIdentBreak<Trim<Name>> extends true
+            ? ParseFnTail<Trim<Name>, SplitTopCommas<ImplParamsStr>, AfterLParen, Deps, TMap, Exports, GenNames>
+            : Exports & { readonly $types: TMap }
           : Exports & { readonly $types: TMap }
-        : C extends `fn ${infer Name}(${infer AfterLParen}`
-          ? TakeParenBlock<AfterLParen> extends [infer ParamsStr extends string, infer AfterRParen extends string]
-            ? Trim<AfterRParen> extends `-> ${infer AfterArrow}`
-              ? ExtractReturnType<AfterArrow> extends [infer RetStr extends string, infer AfterBodyOpen extends string]
-                ? SkipBraceBlock<AfterBodyOpen> extends [string, infer Rest extends string]
-                  ? ParseDecls<
-                      Rest,
-                      Deps,
-                      TMap,
-                      Exports &
-                        Record<
-                          Trim<Name>,
-                          BuildFnExport<
-                            Trim<Name>,
-                            ClassifyParams<SplitTopCommas<ParamsStr>>,
-                            RetStr,
-                            TMap,
-                            Deps
-                          >
-                        >
-                    >
-                  : Exports & { readonly $types: TMap }
+        : HasNoIdentBreak<Trim<RawHead>> extends true
+          ? ParseFnTail<Trim<RawHead>, [], AfterLParen, Deps, TMap, Exports, GenNames>
+          : Exports & { readonly $types: TMap }
+    : C extends `law ${string}(${infer AfterLParen}`
+      ? TakeParenBlock<AfterLParen> extends [string, infer AfterParams extends string]
+        ? AfterParams extends `${string}{${infer AfterBrace1}`
+          ? SkipBraceBlock<AfterBrace1> extends [string, infer Rest1 extends string]
+            ? Trim<Rest1> extends `{${infer AfterBrace2}`
+              ? SkipBraceBlock<AfterBrace2> extends [string, infer Rest2 extends string]
+                ? ParseDecls<Rest2, Deps, TMap, Exports, GenNames>
                 : Exports & { readonly $types: TMap }
-              : Exports & { readonly $types: TMap }
+              : ParseDecls<Rest1, Deps, TMap, Exports, GenNames>
             : Exports & { readonly $types: TMap }
-          : C extends `law ${string}{${infer After}`
-            ? SkipBraceBlock<After> extends [string, infer Rest extends string]
-              ? Trim<Rest> extends `{${infer AfterProof}`
-                ? SkipBraceBlock<AfterProof> extends [string, infer Rest2 extends string]
-                  ? ParseDecls<Rest2, Deps, TMap, Exports>
-                  : Exports & { readonly $types: TMap }
-                : ParseDecls<Rest, Deps, TMap, Exports>
-              : Exports & { readonly $types: TMap }
-            : Exports & { readonly $types: TMap }
+          : Exports & { readonly $types: TMap }
+        : Exports & { readonly $types: TMap }
+    : Exports & { readonly $types: TMap }
   : Exports & { readonly $types: TMap };
 
 export type HooModule<

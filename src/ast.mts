@@ -25,6 +25,7 @@ export type DomainKind = "Nat" | "Int" | "Bool" | "String" | "Unit" | "Gen";
 export interface SurfaceParam {
   readonly name: string;
   readonly ty: SurfaceExpr;
+  readonly implicit?: boolean;
   readonly span?: Span;
 }
 
@@ -203,6 +204,7 @@ export type SurfaceDecl =
       readonly tag: "EnumDecl";
       readonly name: string;
       readonly nameSpan?: Span;
+      readonly params: ReadonlyArray<SurfaceParam>;
       readonly variants: ReadonlyArray<SurfaceEnumVariant>;
       readonly span?: Span;
     }
@@ -281,10 +283,15 @@ export type CoreTerm =
       readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm }>;
     }
   | { readonly tag: "Field"; readonly target: CoreTerm; readonly field: string }
-  | { readonly tag: "EnumType"; readonly enumName: string }
+  | {
+      readonly tag: "EnumType";
+      readonly enumName: string;
+      readonly typeArgs?: ReadonlyArray<CoreTerm>;
+    }
   | {
       readonly tag: "EnumVal";
       readonly enumName: string;
+      readonly typeArgs?: ReadonlyArray<CoreTerm>;
       readonly variant: string;
       readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm }>;
     }

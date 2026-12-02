@@ -59,7 +59,7 @@
           }
         },
         {
-          "match": "\\b(type|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(type|enum|inductive)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.hoo" },
             "2": { "name": "entity.name.type.hoo" }
@@ -75,7 +75,7 @@
         },
         {
           "name": "storage.type.hoo",
-          "match": "\\b(type|enum|fn|law)\\b"
+          "match": "\\b(type|enum|inductive|fn|law)\\b"
         }
       ]
     },

@@ -93,6 +93,7 @@ class Parser {
         case "type":
           return this.parseTypeDecl();
         case "enum":
+        case "inductive":
           return this.parseEnumDecl();
         case "fn":
           return this.parseFnDecl();
@@ -102,7 +103,7 @@ class Parser {
     }
     throw new OwlError(
       "Parser",
-      `Expected top-level declaration ('import', 'use', 'type', 'enum', 'fn', or 'law'), got '${tok.text}'`,
+      `Expected top-level declaration ('import', 'use', 'type', 'enum', 'inductive', 'fn', or 'law'), got '${tok.text}'`,
       this.source,
       tok.span,
     );
@@ -182,6 +183,22 @@ class Parser {
     return params;
   }
 
+  private parseImplicitParamList(): SurfaceParam[] {
+    this.expect("LBrace");
+    const params: SurfaceParam[] = [];
+    while (!this.is("RBrace") && !this.is("EOF")) {
+      const nameTok = this.expect("Ident");
+      this.expect("Colon");
+      const ty = this.parseExpr();
+      params.push({ name: nameTok.text, ty, implicit: true, span: nameTok.span });
+      if (!this.match("Comma")) {
+        break;
+      }
+    }
+    this.expect("RBrace");
+    return params;
+  }
+
   private parseTypeDecl(): SurfaceDecl {
     const start = this.expect("Keyword", "type");
     const nameTok = this.expect("Ident");
@@ -199,8 +216,9 @@ class Parser {
   }
 
   private parseEnumDecl(): SurfaceDecl {
-    const start = this.expect("Keyword", "enum");
+    const start = this.match("Keyword", "enum") ?? this.expect("Keyword", "inductive");
     const nameTok = this.expect("Ident");
+    const params = this.is("LParen") ? this.parseParamList() : [];
     this.expect("LBrace");
     const variants: SurfaceEnumVariant[] = [];
     while (!this.is("RBrace") && !this.is("EOF")) {
@@ -232,6 +250,7 @@ class Parser {
       tag: "EnumDecl",
       name: nameTok.text,
       nameSpan: nameTok.span,
+      params,
       variants,
       span: start.span,
     };
@@ -240,7 +259,8 @@ class Parser {
   private parseFnDecl(): SurfaceDecl {
     const start = this.expect("Keyword", "fn");
     const nameTok = this.expect("Ident");
-    const params = this.parseParamList();
+    const implicitParams = this.is("LBrace") ? this.parseImplicitParamList() : [];
+    const explicitParams = this.parseParamList();
     this.expect("Arrow");
     const retType = this.parseExpr();
     const body = this.parseBlock();
@@ -248,7 +268,7 @@ class Parser {
       tag: "FnDecl",
       name: nameTok.text,
       nameSpan: nameTok.span,
-      params,
+      params: [...implicitParams, ...explicitParams],
       retType,
       body,
       span: start.span,
@@ -258,7 +278,8 @@ class Parser {
   private parseLawDecl(): SurfaceDecl {
     const start = this.expect("Keyword", "law");
     const nameTok = this.expect("Ident");
-    const params = this.parseParamList();
+    const implicitParams = this.is("LBrace") ? this.parseImplicitParamList() : [];
+    const explicitParams = this.parseParamList();
     this.expect("Colon");
     const goal = this.parseExpr();
     const proof = this.parseBlock();
@@ -266,7 +287,7 @@ class Parser {
       tag: "LawDecl",
       name: nameTok.text,
       nameSpan: nameTok.span,
-      params,
+      params: [...implicitParams, ...explicitParams],
       goal,
       proof,
       span: start.span,

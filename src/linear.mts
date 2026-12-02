@@ -1,5 +1,5 @@
 import { OwlError, type Span } from "./errors.mts";
-import { prettyCore, prettyValue, quote, type Value } from "./nbe.mts";
+import { evalCore, prettyCore, prettyValue, projectField, quote, type Value } from "./nbe.mts";
 
 // Linear expression: sum(coeffs[i] * x_i) + constant
 interface LinExpr {
@@ -21,16 +21,20 @@ interface AtomInfo {
   readonly isSubResult: boolean;
 }
 
-interface SubSplit {
-  readonly left: LinExpr;
-  readonly right: LinExpr;
+interface SplitBranch {
+  readonly constraints: ReadonlyArray<Constraint>;
+  readonly value: LinExpr;
+}
+
+interface PiecewiseSplit {
   readonly resultVar: number;
+  readonly branches: ReadonlyArray<SplitBranch>;
 }
 
 class LinearContext {
   readonly atoms: AtomInfo[] = [];
   private readonly keyToId = new Map<string, number>();
-  readonly subSplits: SubSplit[] = [];
+  readonly splits: PiecewiseSplit[] = [];
   private readonly depth: number;
   private readonly names: ReadonlyArray<string>;
 
@@ -53,19 +57,34 @@ class LinearContext {
     return id;
   }
 
-  getOrCreateNatSub(left: LinExpr, right: LinExpr, rawVal: Value): number {
+  getOrCreatePiecewise(
+    keyPrefix: string,
+    rawVal: Value,
+    isNat: boolean,
+    buildBranches: () => ReadonlyArray<SplitBranch>,
+  ): number {
     const quoted = quote(this.depth, rawVal);
-    const key = `nat_sub:${JSON.stringify(quoted, (_k, v) => (typeof v === "bigint" ? `${v}n` : v))}`;
+    const key = `${keyPrefix}:${JSON.stringify(quoted, (_k, v) => (typeof v === "bigint" ? `${v}n` : v))}`;
     const existing = this.keyToId.get(key);
     if (existing !== undefined) {
       return existing;
     }
     const id = this.atoms.length;
     const displayName = prettyCore(quoted, this.names);
-    this.atoms.push({ id, key, displayName, isNat: true, isSubResult: true });
+    this.atoms.push({ id, key, displayName, isNat, isSubResult: true });
     this.keyToId.set(key, id);
-    this.subSplits.push({ left, right, resultVar: id });
+    const branches = buildBranches();
+    this.splits.push({ resultVar: id, branches });
     return id;
+  }
+
+  getOrCreateNatSub(left: LinExpr, right: LinExpr, rawVal: Value): number {
+    const diff = linSub(left, right);
+    const underflow = linSub(linSub(right, left), linConst(1n));
+    return this.getOrCreatePiecewise("nat_sub", rawVal, true, () => [
+      { constraints: [diff], value: diff },
+      { constraints: [underflow], value: linConst(0n) },
+    ]);
   }
 }
 
@@ -115,12 +134,125 @@ function isNatTypedValue(val: Value): boolean {
   return false;
 }
 
+function extractBoolBranches(
+  ctx: LinearContext,
+  condVal: Value,
+): { readonly pos: ReadonlyArray<ReadonlyArray<Constraint>>; readonly neg: ReadonlyArray<ReadonlyArray<Constraint>> } | null {
+  if (condVal.tag === "VBool") {
+    return condVal.value ? { pos: [[]], neg: [] } : { pos: [], neg: [[]] };
+  }
+  if (condVal.tag !== "VNeutral") {
+    return null;
+  }
+  const neu = condVal.neu;
+  if (neu.tag === "NUnary" && neu.op === "!") {
+    const inner = extractBoolBranches(ctx, {
+      tag: "VNeutral",
+      ty: { tag: "VPrimType", kind: "Bool" },
+      neu: neu.expr,
+    });
+    if (!inner) return null;
+    return { pos: inner.neg, neg: inner.pos };
+  }
+  if (neu.tag !== "NBin") {
+    return null;
+  }
+  const { op, domainKind, left, right } = neu;
+  if (op === "&&" || op === "||") {
+    const a = extractBoolBranches(ctx, left);
+    const b = extractBoolBranches(ctx, right);
+    if (!a || !b) return null;
+    const combine = (
+      xs: ReadonlyArray<ReadonlyArray<Constraint>>,
+      ys: ReadonlyArray<ReadonlyArray<Constraint>>,
+    ): ReadonlyArray<ReadonlyArray<Constraint>> => {
+      const out: Constraint[][] = [];
+      for (const x of xs) {
+        for (const y of ys) {
+          out.push([...x, ...y]);
+          if (out.length > 8) return out;
+        }
+      }
+      return out;
+    };
+    const pos = op === "&&" ? combine(a.pos, b.pos) : [...a.pos, ...b.pos];
+    const neg = op === "&&" ? [...a.neg, ...b.neg] : combine(a.neg, b.neg);
+    if (pos.length > 8 || neg.length > 8) return null;
+    return { pos, neg };
+  }
+
+  const isNat = domainKind === "Nat" || isNatTypedValue(left) || isNatTypedValue(right);
+  const l = toLinExpr(ctx, left, isNat);
+  const r = toLinExpr(ctx, right, isNat);
+  if (op === "<=") {
+    return {
+      pos: [[linSub(r, l)]],
+      neg: [[linSub(linSub(l, r), linConst(1n))]],
+    };
+  }
+  if (op === "<") {
+    return {
+      pos: [[linSub(linSub(r, l), linConst(1n))]],
+      neg: [[linSub(l, r)]],
+    };
+  }
+  if (op === ">=") {
+    return {
+      pos: [[linSub(l, r)]],
+      neg: [[linSub(linSub(r, l), linConst(1n))]],
+    };
+  }
+  if (op === ">") {
+    return {
+      pos: [[linSub(linSub(l, r), linConst(1n))]],
+      neg: [[linSub(r, l)]],
+    };
+  }
+  if (op === "==" && (domainKind === "Nat" || domainKind === "Int" || isNat)) {
+    return {
+      pos: [[linSub(l, r), linSub(r, l)]],
+      neg: [
+        [linSub(linSub(l, r), linConst(1n))],
+        [linSub(linSub(r, l), linConst(1n))],
+      ],
+    };
+  }
+  if (op === "!=" && (domainKind === "Nat" || domainKind === "Int" || isNat)) {
+    return {
+      pos: [
+        [linSub(linSub(l, r), linConst(1n))],
+        [linSub(linSub(r, l), linConst(1n))],
+      ],
+      neg: [[linSub(l, r), linSub(r, l)]],
+    };
+  }
+  return null;
+}
+
 function toLinExpr(ctx: LinearContext, val: Value, expectNat: boolean): LinExpr {
   if (val.tag === "VNat" || val.tag === "VInt") {
     return linConst(val.value);
   }
   if (val.tag === "VNeutral") {
     const neu = val.neu;
+    if (neu.tag === "NIf") {
+      const condVal: Value = { tag: "VNeutral", ty: { tag: "VPrimType", kind: "Bool" }, neu: neu.cond };
+      const condBranches = extractBoolBranches(ctx, condVal);
+      if (condBranches !== null) {
+        const thenVal = evalCore(neu.env, neu.globals, neu.thenBranch);
+        const elseVal = evalCore(neu.env, neu.globals, neu.elseBranch);
+        const isNat = expectNat || (isNatTypedValue(thenVal) && isNatTypedValue(elseVal));
+        const id = ctx.getOrCreatePiecewise("if_val", val, isNat, () => {
+          const thenLin = toLinExpr(ctx, thenVal, isNat);
+          const elseLin = toLinExpr(ctx, elseVal, isNat);
+          return [
+            ...condBranches.pos.map((cs) => ({ constraints: cs, value: thenLin })),
+            ...condBranches.neg.map((cs) => ({ constraints: cs, value: elseLin })),
+          ];
+        });
+        return linVar(id);
+      }
+    }
     if (neu.tag === "NUnary" && neu.op === "-") {
       const inner: Value = { tag: "VNeutral", ty: { tag: "VPrimType", kind: "Int" }, neu: neu.expr };
       return linScale(toLinExpr(ctx, inner, false), -1n);
@@ -167,6 +299,20 @@ function extractPropConstraints(ctx: LinearContext, prop: Value, out: Constraint
       if (prop.left.tag === "VBool" && prop.left.value === true) {
         return extractPropConstraints(ctx, prop.right, out);
       }
+      if (prop.right.tag === "VBool" && prop.right.value === false) {
+        const branches = extractBoolBranches(ctx, prop.left);
+        if (branches && branches.neg.length === 1) {
+          out.push(...branches.neg[0]!);
+          return true;
+        }
+      }
+      if (prop.left.tag === "VBool" && prop.left.value === false) {
+        const branches = extractBoolBranches(ctx, prop.right);
+        if (branches && branches.neg.length === 1) {
+          out.push(...branches.neg[0]!);
+          return true;
+        }
+      }
     }
     if (prop.ty.tag === "VPrimType" && (prop.ty.kind === "Nat" || prop.ty.kind === "Int")) {
       const isNat = prop.ty.kind === "Nat";
@@ -177,6 +323,14 @@ function extractPropConstraints(ctx: LinearContext, prop: Value, out: Constraint
       return true;
     }
     return false;
+  }
+
+  if (prop.tag === "VNeutral" && prop.neu.tag === "NUnary" && prop.neu.op === "!") {
+    const branches = extractBoolBranches(ctx, prop);
+    if (branches && branches.pos.length === 1) {
+      out.push(...branches.pos[0]!);
+      return true;
+    }
   }
 
   if (prop.tag === "VNeutral" && prop.neu.tag === "NBin") {
@@ -269,6 +423,23 @@ function extractGoalObligations(
           negated: linSub(linScale(diff2, -1n), linConst(1n)),
         },
       ];
+    }
+    if (goal.ty.tag === "VRecordType") {
+      const all: GoalObligation[] = [];
+      for (const f of goal.ty.fields) {
+        const fieldGoal: Value = {
+          tag: "VEqType",
+          ty: f.ty,
+          left: projectField(goal.left, f.name),
+          right: projectField(goal.right, f.name),
+        };
+        const sub = extractGoalObligations(ctx, fieldGoal, depth, names);
+        if (sub === null) {
+          return null;
+        }
+        all.push(...sub);
+      }
+      return all;
     }
     return null;
   }
@@ -483,10 +654,9 @@ function solveFM(initial: ReadonlyArray<Constraint>, varIds: ReadonlyArray<numbe
   return { sat: true, model };
 }
 
-function checkWithSubSplits(
+function checkWithSplits(
   ctx: LinearContext,
   baseConstraints: ReadonlyArray<Constraint>,
-  splits: ReadonlyArray<SubSplit>,
   splitIdx: number,
 ): { readonly proven: boolean; readonly model: Map<number, bigint> | null } {
   const varIds = ctx.atoms.map((a) => a.id);
@@ -497,35 +667,22 @@ function checkWithSubSplits(
     return { proven: true, model: null };
   }
 
-  if (splitIdx >= splits.length) {
+  if (splitIdx >= ctx.splits.length) {
     return { proven: false, model: quickCheck.model };
   }
 
-  const split = splits[splitIdx]!;
+  const split = ctx.splits[splitIdx]!;
   const z = linVar(split.resultVar);
 
-  // Branch 1: left - right >= 0 AND z == left - right
-  const diff = linSub(split.left, split.right);
-  const b1 = checkWithSubSplits(
-    ctx,
-    [...baseConstraints, diff, linSub(z, diff), linSub(diff, z)],
-    splits,
-    splitIdx + 1,
-  );
-  if (!b1.proven) {
-    return b1;
-  }
-
-  // Branch 2: right - left - 1 >= 0 AND z == 0
-  const underflow = linSub(linSub(split.right, split.left), linConst(1n));
-  const b2 = checkWithSubSplits(
-    ctx,
-    [...baseConstraints, underflow, z, linScale(z, -1n)],
-    splits,
-    splitIdx + 1,
-  );
-  if (!b2.proven) {
-    return b2;
+  for (const br of split.branches) {
+    const res = checkWithSplits(
+      ctx,
+      [...baseConstraints, ...br.constraints, linSub(z, br.value), linSub(br.value, z)],
+      splitIdx + 1,
+    );
+    if (!res.proven) {
+      return res;
+    }
   }
 
   return { proven: true, model: null };
@@ -563,7 +720,7 @@ export function proveLinear(
       }
     }
 
-    const res = checkWithSubSplits(ctx, allConstraints, ctx.subSplits, 0);
+    const res = checkWithSplits(ctx, allConstraints, 0);
     if (!res.proven) {
       let counterexampleMsg = "";
       if (res.model !== null) {

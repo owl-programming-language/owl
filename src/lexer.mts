@@ -43,6 +43,7 @@ export interface Token {
 const KEYWORDS = new Set([
   "type",
   "enum",
+  "inductive",
   "fn",
   "law",
   "import",
