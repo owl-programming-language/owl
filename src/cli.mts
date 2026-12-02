@@ -9,7 +9,9 @@ import {
   analyzeGoInlineRegions,
   compileGoInlineFileToGo,
   compileHooFileToGo,
+  resolveGoIntMode,
   shouldAutoSyncHooGo,
+  type GoIntMode,
 } from "./go_gen.mts";
 import {
   compileHooFileToLean,
@@ -21,6 +23,7 @@ import { extractHooRegions, extractTsImports } from "./lsp/regions.mts";
 import { loadHooModule, metaToImportedInfo } from "./module.mts";
 import { parseProgram } from "./parser.mts";
 import { DEFAULT_ROOST_TOML, loadRoostConfig } from "./roost.mts";
+import { compileHooFileToTs } from "./ts_gen.mts";
 
 function readCliVersion(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
@@ -38,7 +41,7 @@ function readCliVersion(): string {
     if (parent === dir) break;
     dir = parent;
   }
-  return "0.1.0";
+  return "0.2.0";
 }
 
 function printHelp(): void {
@@ -47,7 +50,7 @@ function printHelp(): void {
 Usage:
   owl init [--force]               Create a Roost.toml manifest in the current directory
   owl check [paths...]             Verify .hoo files and inline TS/Go Owl blocks
-  owl cast [paths...] [options]    Cast verified pellets (.d.hoo.ts, *_hoo.gen.go, .pellet.json, .lean)
+  owl cast [paths...] [options]    Cast verified pellets (.d.hoo.ts, *_hoo.gen.mts, *_hoo.gen.go, .pellet.json, .lean)
   owl build [paths...] [options]   Alias for 'owl cast'
   owl verify [paths...]            Cross-verify .hoo and inline TS/Go laws against Lean 4
   owl --version                    Print version
@@ -55,7 +58,9 @@ Usage:
 
 Cast options:
   --dts                            Emit TypeScript declaration pellets (*.d.hoo.ts)
+  --ts                             Emit standalone TypeScript runtime pellets (*_hoo.gen.mts)
   --go                             Emit Go guardrail pellets (*_hoo.gen.go, *_inline_hoo.gen.go)
+  --go-bigint                      Use math/big (*big.Int) in emitted Go pellets
   --ir                             Emit normalized JSON IR pellets (*.pellet.json)
   --lean                           Emit Lean 4 cross-verification files (*.lean)
   --package <name>                 Override generated Go package name
@@ -76,12 +81,14 @@ function isGeneratedGoFile(name: string): boolean {
   );
 }
 
-function isDeclarationTsFile(name: string): boolean {
+function isGeneratedTsFile(name: string): boolean {
   return (
     name.endsWith(".d.ts") ||
     name.endsWith(".d.mts") ||
     name.endsWith(".d.cts") ||
-    name.endsWith(".d.hoo.ts")
+    name.endsWith(".d.hoo.ts") ||
+    name.endsWith("_hoo.gen.mts") ||
+    name.endsWith("_hoo.gen.ts")
   );
 }
 
@@ -109,7 +116,7 @@ function walkScanDir(dir: string, out: CollectedFiles): void {
         }
       } else if (
         (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx") || entry.name.endsWith(".mts")) &&
-        !isDeclarationTsFile(entry.name)
+        !isGeneratedTsFile(entry.name)
       ) {
         const src = fs.readFileSync(full, "utf8");
         if (extractHooRegions(src, { language: "ts" }).length > 0) {
@@ -294,9 +301,11 @@ function handleCast(rawArgs: ReadonlyArray<string>): void {
   const t0 = performance.now();
   let checkOnly = false;
   let wantDts = false;
+  let wantTs = false;
   let wantGo = false;
   let wantIr = false;
   let wantLean = false;
+  let goBigIntFlag = false;
   let packageName: string | undefined;
   const inputs: string[] = [];
 
@@ -304,7 +313,9 @@ function handleCast(rawArgs: ReadonlyArray<string>): void {
     const arg = rawArgs[i]!;
     if (arg === "--check") checkOnly = true;
     else if (arg === "--dts") wantDts = true;
+    else if (arg === "--ts") wantTs = true;
     else if (arg === "--go") wantGo = true;
+    else if (arg === "--go-bigint") goBigIntFlag = true;
     else if (arg === "--ir") wantIr = true;
     else if (arg === "--lean") wantLean = true;
     else if (arg === "--package") {
@@ -320,13 +331,15 @@ function handleCast(rawArgs: ReadonlyArray<string>): void {
   }
 
   const loaded = loadRoostConfig(process.cwd());
-  const explicitTargetFlag = wantDts || wantGo || wantIr || wantLean;
+  const explicitTargetFlag = wantDts || wantTs || wantGo || wantIr || wantLean;
   const cfgCast = loaded?.config.cast;
   const emitDts = explicitTargetFlag ? wantDts : (cfgCast?.dts ?? true);
+  const emitTs = explicitTargetFlag ? wantTs : (cfgCast?.ts ?? false);
   const emitGo = explicitTargetFlag ? wantGo : (cfgCast?.go ?? true);
   const emitIr = explicitTargetFlag ? wantIr : (cfgCast?.pelletIr ?? false);
   const emitLean = explicitTargetFlag ? wantLean : (cfgCast?.lean ?? false);
   const goPkgOverride = packageName ?? cfgCast?.goPackage;
+  const goIntOverride: GoIntMode | undefined = goBigIntFlag ? "big" : cfgCast?.goInt;
 
   const baseDir = inputs.length === 0 && loaded ? path.dirname(loaded.path) : process.cwd();
   const scanPaths = inputs.length === 0 && loaded ? loaded.config.roost.include : inputs;
@@ -341,6 +354,13 @@ function handleCast(rawArgs: ReadonlyArray<string>): void {
       const dts = generateHooDts(meta, hooPath);
       const outPath = path.join(path.dirname(hooPath), `${path.basename(hooPath, ".hoo")}.d.hoo.ts`);
       pelletCount += syncPelletFile(outPath, dts, checkOnly, stale, "Cast pellet:");
+    }
+  }
+
+  if (emitTs) {
+    for (const hooPath of files.hooFiles) {
+      const res = compileHooFileToTs(hooPath);
+      pelletCount += syncPelletFile(res.outPath, res.tsCode, checkOnly, stale, "Cast pellet:");
     }
   }
 
@@ -359,20 +379,21 @@ function handleCast(rawArgs: ReadonlyArray<string>): void {
       if (!explicitHooSet.has(hooPath) && !shouldAutoSyncHooGo(hooPath, src)) {
         continue;
       }
-      const res = compileHooFileToGo(
-        hooPath,
-        goPkgOverride ? { packageName: goPkgOverride } : undefined,
-      );
+      const intMode = resolveGoIntMode(src, goIntOverride);
+      const res = compileHooFileToGo(hooPath, {
+        ...(goPkgOverride ? { packageName: goPkgOverride } : {}),
+        intMode,
+      });
       pelletCount += syncPelletFile(res.outPath, res.goCode, checkOnly, stale, "Cast pellet:");
     }
 
     for (const goPath of files.goFiles) {
       const src = fs.readFileSync(goPath, "utf8");
       if (extractHooRegions(src, { language: "go" }).length === 0) continue;
-      const res = compileGoInlineFileToGo(
-        goPath,
-        goPkgOverride ? { packageName: goPkgOverride } : undefined,
-      );
+      const res = compileGoInlineFileToGo(goPath, {
+        ...(goPkgOverride ? { packageName: goPkgOverride } : {}),
+        ...(goIntOverride !== undefined ? { intMode: goIntOverride } : {}),
+      });
       pelletCount += syncPelletFile(res.outPath, res.goCode, checkOnly, stale, "Cast pellet:");
       if (res.needsInlineStub && res.inlineStubPath && res.inlineStubCode) {
         inlineStubs.set(res.inlineStubPath, res.inlineStubCode);

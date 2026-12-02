@@ -15,10 +15,12 @@ import {
   generateGoInlineStub,
   generateHooGo,
   getHooGoOutPath,
+  resolveGoIntMode,
   resolveGoPackageName,
   shouldAutoSyncHooGo,
   type GenerateGoOptions,
   type GoInlineCompileResult,
+  type GoIntMode,
   type HooToGoCompileResult,
 } from "./go_gen.mts";
 import {
@@ -38,6 +40,7 @@ import {
   OWL_META,
   type OwlModuleMeta,
 } from "./module.mts";
+import { owlIntDiv, owlIntMod, owlNatDiv, owlNatMod } from "./nbe.mts";
 import { parseProgram } from "./parser.mts";
 import {
   DEFAULT_ROOST_TOML,
@@ -46,6 +49,12 @@ import {
   type LoadedRoost,
   type RoostConfig,
 } from "./roost.mts";
+import {
+  compileHooFileToTs,
+  generateHooTs,
+  getHooTsOutPath,
+  type HooToTsCompileResult,
+} from "./ts_gen.mts";
 import type { HooModule, InferTypes, OwlProof } from "./ts_types.mts";
 
 export {
@@ -56,15 +65,23 @@ export {
   compileGoInlineFileToGo,
   compileHooFileToGo,
   compileHooFileToLean,
+  compileHooFileToTs,
   generateGoFromPrograms,
   generateGoInlineStub,
   generateHooDts,
   generateHooGo,
+  generateHooTs,
   generateLeanFromHoo,
   getHooGoOutPath,
+  getHooTsOutPath,
   loadHooModule,
   loadRoostConfig,
+  owlIntDiv,
+  owlIntMod,
+  owlNatDiv,
+  owlNatMod,
   parseRoostToml,
+  resolveGoIntMode,
   resolveGoPackageName,
   resolveLeanBin,
   shouldAutoSyncHooGo,
@@ -72,9 +89,11 @@ export {
   type GenerateGoOptions,
   type GenerateLeanOptions,
   type GoInlineCompileResult,
+  type GoIntMode,
   type HooModule,
   type HooToGoCompileResult,
   type HooToLeanResult,
+  type HooToTsCompileResult,
   type InferTypes,
   type LeanVerifyResult,
   type LoadedRoost,

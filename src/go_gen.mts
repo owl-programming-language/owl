@@ -92,11 +92,14 @@ const GO_KEYWORDS = new Set([
   "recover",
 ]);
 
+export type GoIntMode = "fixed" | "big";
+
 export interface GenerateGoOptions {
   readonly packageName?: string;
   readonly sourceName?: string;
   readonly fileSlug?: string;
   readonly externalSamePkgNames?: ReadonlySet<string>;
+  readonly intMode?: GoIntMode;
 }
 
 export interface GoInlineCompileResult {
@@ -130,6 +133,16 @@ export function extractGoPackageDecl(goSource: string): string | null {
 export function extractHooGoPackageDirective(hooSource: string): string | null {
   const m = /^\s*\/\/\s*(?:go:package|@go-package)\s+([A-Za-z_][A-Za-z0-9_]*)\b/m.exec(hooSource);
   return m?.[1] ?? null;
+}
+
+export function resolveGoIntMode(sourceText: string, override?: GoIntMode): GoIntMode {
+  if (override !== undefined) {
+    return override;
+  }
+  if (/^\s*\/\/\s*(?:go:bigint|@go-bigint|go:int\s+big|@go-int\s+big)\b/m.test(sourceText)) {
+    return "big";
+  }
+  return "fixed";
 }
 
 function sanitizeGoPackageIdent(raw: string): string {
@@ -318,17 +331,24 @@ interface CompileScopeSlot {
 
 interface SharedGoFlags {
   needsReflect: boolean;
+  needsBigMath: boolean;
+  needsBigDeepEqual: boolean;
   needsNatAdd: boolean;
   needsNatSub: boolean;
   needsNatMul: boolean;
+  needsNatDiv: boolean;
+  needsNatMod: boolean;
   needsIntAdd: boolean;
   needsIntSub: boolean;
   needsIntMul: boolean;
+  needsIntDiv: boolean;
+  needsIntMod: boolean;
   needsIntNeg: boolean;
 }
 
 interface EmitState extends SharedGoFlags {
   readonly fileSlug: string;
+  readonly intMode: GoIntMode;
   readonly globals: GlobalEnv;
   readonly enumDefs: ReadonlyMap<string, GlobalEnumDef>;
   readonly emittedDecls: ReadonlySet<string>;
@@ -339,13 +359,60 @@ interface EmitState extends SharedGoFlags {
 
 function mergeFlags(dst: SharedGoFlags, src: SharedGoFlags): void {
   dst.needsReflect = dst.needsReflect || src.needsReflect;
+  dst.needsBigMath = dst.needsBigMath || src.needsBigMath;
+  dst.needsBigDeepEqual = dst.needsBigDeepEqual || src.needsBigDeepEqual;
   dst.needsNatAdd = dst.needsNatAdd || src.needsNatAdd;
   dst.needsNatSub = dst.needsNatSub || src.needsNatSub;
   dst.needsNatMul = dst.needsNatMul || src.needsNatMul;
+  dst.needsNatDiv = dst.needsNatDiv || src.needsNatDiv;
+  dst.needsNatMod = dst.needsNatMod || src.needsNatMod;
   dst.needsIntAdd = dst.needsIntAdd || src.needsIntAdd;
   dst.needsIntSub = dst.needsIntSub || src.needsIntSub;
   dst.needsIntMul = dst.needsIntMul || src.needsIntMul;
+  dst.needsIntDiv = dst.needsIntDiv || src.needsIntDiv;
+  dst.needsIntMod = dst.needsIntMod || src.needsIntMod;
   dst.needsIntNeg = dst.needsIntNeg || src.needsIntNeg;
+}
+
+function createEmptySharedFlags(): SharedGoFlags {
+  return {
+    needsReflect: false,
+    needsBigMath: false,
+    needsBigDeepEqual: false,
+    needsNatAdd: false,
+    needsNatSub: false,
+    needsNatMul: false,
+    needsNatDiv: false,
+    needsNatMod: false,
+    needsIntAdd: false,
+    needsIntSub: false,
+    needsIntMul: false,
+    needsIntDiv: false,
+    needsIntMod: false,
+    needsIntNeg: false,
+  };
+}
+
+function createEmitState(
+  fileSlug: string,
+  intMode: GoIntMode,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  emittedDecls: ReadonlySet<string>,
+  reservedGlobals: ReadonlySet<string>,
+  usedScopeNames: Set<string>,
+): EmitState {
+  return {
+    fileSlug,
+    intMode,
+    globals,
+    enumDefs,
+    emittedDecls,
+    reservedGlobals,
+    usedScopeNames,
+    usedLocals: new Set(),
+    ...createEmptySharedFlags(),
+  };
 }
 
 function resolveGoEnumDef(
@@ -461,6 +528,7 @@ function getEnumRuntimeValueArgs(
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
   localTypeNames: ReadonlyMap<number, string>,
   emittedDecls: ReadonlySet<string>,
+  intMode: GoIntMode,
 ): EnumRuntimeArgInfo[] {
   const out: EnumRuntimeArgInfo[] = [];
   const env: Value[] = [];
@@ -470,7 +538,7 @@ function getEnumRuntimeValueArgs(
     const b = allBinders[i]!;
     const domVal = evalCore(env, globals, b.ty);
     if (b.ty.tag !== "Sort" && domVal.tag !== "VSort" && !isErasedValue(domVal, enumDefs)) {
-      const goTy = renderCoreToGoType(b.ty, env, localTypeNames, emittedDecls, globals, enumDefs);
+      const goTy = renderCoreToGoType(b.ty, env, localTypeNames, emittedDecls, globals, enumDefs, intMode);
       out.push({
         pos: i,
         name: b.name,
@@ -507,14 +575,15 @@ function renderValueToGoType(
   knownAliases: ReadonlySet<string>,
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
   depth = 0,
+  intMode: GoIntMode = "fixed",
 ): string {
   switch (val.tag) {
     case "VPrimType":
       switch (val.kind) {
         case "Nat":
-          return "uint64";
+          return intMode === "big" ? "*big.Int" : "uint64";
         case "Int":
-          return "int64";
+          return intMode === "big" ? "*big.Int" : "int64";
         case "Bool":
           return "bool";
         case "String":
@@ -542,7 +611,7 @@ function renderValueToGoType(
       }
       const fieldStrs = fields.map(
         (f, idx) =>
-          `${toGoExportedName(f.name)} ${renderValueToGoType(f.ty, localTypeNames, knownAliases, enumDefs, depth + idx + 1)}`,
+          `${toGoExportedName(f.name)} ${renderValueToGoType(f.ty, localTypeNames, knownAliases, enumDefs, depth + idx + 1, intMode)}`,
       );
       return `struct { ${fieldStrs.join("; ")} }`;
     }
@@ -556,7 +625,7 @@ function renderValueToGoType(
       const args = sortIndices
         .filter((idx) => idx < val.typeArgs.length)
         .map((idx) =>
-          renderValueToGoType(val.typeArgs[idx]!, localTypeNames, knownAliases, enumDefs, depth),
+          renderValueToGoType(val.typeArgs[idx]!, localTypeNames, knownAliases, enumDefs, depth, intMode),
         );
       return args.length > 0 ? `${goName}[${args.join(", ")}]` : goName;
     }
@@ -564,11 +633,11 @@ function renderValueToGoType(
       const isPropOrSort = val.domain.tag === "VSort" || val.domain.tag === "VEqType";
       const fresh = makeNeutralVar(depth, val.name, val.domain);
       const codVal = applyClosure(val.codomain, fresh);
-      const codGo = renderValueToGoType(codVal, localTypeNames, knownAliases, enumDefs, depth + 1);
+      const codGo = renderValueToGoType(codVal, localTypeNames, knownAliases, enumDefs, depth + 1, intMode);
       if (isPropOrSort) {
         return codGo;
       }
-      const domGo = renderValueToGoType(val.domain, localTypeNames, knownAliases, enumDefs, depth);
+      const domGo = renderValueToGoType(val.domain, localTypeNames, knownAliases, enumDefs, depth, intMode);
       return `func(${domGo}) ${codGo}`;
     }
     case "VNeutral": {
@@ -593,6 +662,7 @@ function renderCoreToGoType(
   knownAliases: ReadonlySet<string>,
   globals: GlobalEnv,
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  intMode: GoIntMode = "fixed",
 ): string {
   if (term.tag === "Global") {
     const entry = globals.get(term.name);
@@ -614,6 +684,7 @@ function renderCoreToGoType(
           knownAliases,
           globals,
           enumDefs,
+          intMode,
         );
         return typeArgs.length > 0 ? `${goName}[${typeArgs.join(", ")}]` : goName;
       }
@@ -630,7 +701,7 @@ function renderCoreToGoType(
     const renderedArgs = sortIndices
       .filter((idx) => idx < args.length)
       .map((idx) =>
-        renderCoreToGoType(args[idx]!, env, localTypeNames, knownAliases, globals, enumDefs),
+        renderCoreToGoType(args[idx]!, env, localTypeNames, knownAliases, globals, enumDefs, intMode),
       );
     return renderedArgs.length > 0 ? `${goName}[${renderedArgs.join(", ")}]` : goName;
   }
@@ -642,7 +713,7 @@ function renderCoreToGoType(
     }
   }
   const v = evalCore(env, globals, term);
-  return renderValueToGoType(v, localTypeNames, knownAliases, enumDefs, env.length);
+  return renderValueToGoType(v, localTypeNames, knownAliases, enumDefs, env.length, intMode);
 }
 
 function flattenAppSpine(term: CoreTerm): { head: CoreTerm; args: CoreTerm[] } {
@@ -664,6 +735,7 @@ function renderAliasAppTypeArgs(
   knownAliases: ReadonlySet<string>,
   globals: GlobalEnv,
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  intMode: GoIntMode = "fixed",
 ): string[] {
   if (!alias.fullTerm) return [];
   const sortIndices: number[] = [];
@@ -678,17 +750,21 @@ function renderAliasAppTypeArgs(
   }
   return sortIndices
     .filter((idx) => idx < args.length)
-    .map((idx) => renderCoreToGoType(args[idx]!, env, localTypeNames, knownAliases, globals, enumDefs));
+    .map((idx) => renderCoreToGoType(args[idx]!, env, localTypeNames, knownAliases, globals, enumDefs, intMode));
 }
 
 function isComparableValue(
   val: Value,
   globals: GlobalEnv,
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  intMode: GoIntMode = "fixed",
   visited = new Set<string>(),
 ): boolean {
   switch (val.tag) {
     case "VPrimType":
+      if (intMode === "big" && (val.kind === "Nat" || val.kind === "Int")) {
+        return false;
+      }
       return true;
     case "VRecordType": {
       const evalEnv = [...val.env];
@@ -696,11 +772,11 @@ function isComparableValue(
         const f = val.fields[i]!;
         const fVal = evalCore(evalEnv, val.globals, f.ty);
         if (!f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
-          if (!isComparableValue(fVal, val.globals, enumDefs, visited)) {
+          if (!isComparableValue(fVal, val.globals, enumDefs, intMode, visited)) {
             return false;
           }
         }
-        evalEnv.push(makeNeutralVar(evalEnv.length, f.name, fVal));
+        evalEnv.push(makeNeutralVar(envLengthOr(evalEnv.length), f.name, fVal));
       }
       return true;
     }
@@ -711,7 +787,7 @@ function isComparableValue(
       const sortIndices = getEnumSortParamIndices(ed);
       for (const idx of sortIndices) {
         const ta = val.typeArgs[idx];
-        if (!ta || !isComparableValue(ta, globals, enumDefs, visited)) {
+        if (!ta || !isComparableValue(ta, globals, enumDefs, intMode, visited)) {
           return false;
         }
       }
@@ -721,7 +797,7 @@ function isComparableValue(
         for (const f of v.fields) {
           const fVal = evalCore(envSlice, globals, f.ty);
           if (!f.implicit && !f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
-            if (!isComparableValue(fVal, globals, enumDefs, visited)) {
+            if (!isComparableValue(fVal, globals, enumDefs, intMode, visited)) {
               return false;
             }
           }
@@ -733,6 +809,10 @@ function isComparableValue(
     default:
       return false;
   }
+}
+
+function envLengthOr(len: number): number {
+  return len;
 }
 
 function inferCoreValue(
@@ -778,7 +858,7 @@ function inferCoreValue(
       case "Unary":
         return term.op === "!" ? { tag: "VPrimType", kind: "Bool" } : inferCoreValue(term.expr, env, globals, enumDefs);
       case "Bin":
-        if (term.op === "+" || term.op === "-" || term.op === "*") {
+        if (term.op === "+" || term.op === "-" || term.op === "*" || term.op === "/" || term.op === "%") {
           return {
             tag: "VPrimType",
             kind:
@@ -872,6 +952,7 @@ function resolveRecordTargetAlias(
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
   localTypeNames: ReadonlyMap<number, string>,
   knownAliases: ReadonlySet<string>,
+  intMode: GoIntMode = "fixed",
 ): { readonly structExpr: string; readonly recordType: CoreTerm | null; readonly valueType: Value | null } | null {
   if (!expectedType) return null;
   const valEnv = env.map((s) => s.valType);
@@ -899,6 +980,7 @@ function resolveRecordTargetAlias(
           knownAliases,
           globals,
           enumDefs,
+          intMode,
         );
         const structExpr = typeArgs.length > 0 ? `${goName}[${typeArgs.join(", ")}]` : goName;
         const appliedVal = evalCore(valEnv, globals, expectedType);
@@ -913,7 +995,7 @@ function resolveRecordTargetAlias(
   const ev = evalCore(valEnv, globals, expectedType);
   if (ev.tag === "VRecordType") {
     return {
-      structExpr: renderValueToGoType(ev, localTypeNames, knownAliases, enumDefs, env.length),
+      structExpr: renderValueToGoType(ev, localTypeNames, knownAliases, enumDefs, env.length, intMode),
       recordType: null,
       valueType: ev,
     };
@@ -1006,9 +1088,18 @@ function compileExpr(
     case "Lit":
       switch (term.lit.tag) {
         case "Nat":
-          return `uint64(${term.lit.value.toString()})`;
         case "Int":
-          return `int64(${term.lit.value.toString()})`;
+          if (state.intMode === "big") {
+            state.needsBigMath = true;
+            const v = term.lit.value;
+            if (v >= -9223372036854775808n && v <= 9223372036854775807n) {
+              return `big.NewInt(${v.toString()})`;
+            }
+            return `_owlBigLit_${state.fileSlug}(${JSON.stringify(v.toString())})`;
+          }
+          return term.lit.tag === "Nat"
+            ? `uint64(${term.lit.value.toString()})`
+            : `int64(${term.lit.value.toString()})`;
         case "Bool":
           return term.lit.value ? "true" : "false";
         case "String":
@@ -1022,6 +1113,10 @@ function compileExpr(
       if (term.op === "!") {
         return `!(${inner})`;
       }
+      if (state.intMode === "big") {
+        state.needsBigMath = true;
+        return `_owlBigNeg_${state.fileSlug}(${inner})`;
+      }
       state.needsIntNeg = true;
       return `_owlIntNeg_${state.fileSlug}(${inner})`;
     }
@@ -1029,6 +1124,33 @@ function compileExpr(
     case "Bin": {
       const l = compileExpr(term.left, env, state, localTypeNames);
       const r = compileExpr(term.right, env, state, localTypeNames);
+      if (state.intMode === "big" && term.domainKind !== "String") {
+        switch (term.op) {
+          case "+":
+            state.needsBigMath = true;
+            return `_owlBigAdd_${state.fileSlug}(${l}, ${r})`;
+          case "-":
+            state.needsBigMath = true;
+            return term.domainKind === "Nat"
+              ? `_owlBigNatSub_${state.fileSlug}(${l}, ${r})`
+              : `_owlBigSub_${state.fileSlug}(${l}, ${r})`;
+          case "*":
+            state.needsBigMath = true;
+            return `_owlBigMul_${state.fileSlug}(${l}, ${r})`;
+          case "/":
+            state.needsBigMath = true;
+            return `_owlBigDiv_${state.fileSlug}(${l}, ${r})`;
+          case "%":
+            state.needsBigMath = true;
+            return `_owlBigMod_${state.fileSlug}(${l}, ${r})`;
+          case "<":
+          case "<=":
+          case ">":
+          case ">=":
+            state.needsBigMath = true;
+            return `(_owlBigCmp_${state.fileSlug}(${l}, ${r}) ${term.op} 0)`;
+        }
+      }
       switch (term.op) {
         case "+":
           if (term.domainKind === "String") {
@@ -1047,6 +1169,20 @@ function compileExpr(
           }
           state.needsNatMul = true;
           return `_owlNatMul_${state.fileSlug}(${l}, ${r})`;
+        case "/":
+          if (term.domainKind === "Int") {
+            state.needsIntDiv = true;
+            return `_owlIntDiv_${state.fileSlug}(${l}, ${r})`;
+          }
+          state.needsNatDiv = true;
+          return `_owlNatDiv_${state.fileSlug}(${l}, ${r})`;
+        case "%":
+          if (term.domainKind === "Int") {
+            state.needsIntMod = true;
+            return `_owlIntMod_${state.fileSlug}(${l}, ${r})`;
+          }
+          state.needsNatMod = true;
+          return `_owlNatMod_${state.fileSlug}(${l}, ${r})`;
         case "<":
         case "<=":
         case ">":
@@ -1064,9 +1200,22 @@ function compileExpr(
         case "==":
         case "!=": {
           const lVal = inferCoreValue(term.left, valEnv, state.globals, state.enumDefs);
-          const comparable = lVal !== null && isComparableValue(lVal, state.globals, state.enumDefs);
+          if (
+            state.intMode === "big" &&
+            lVal?.tag === "VPrimType" &&
+            (lVal.kind === "Nat" || lVal.kind === "Int")
+          ) {
+            state.needsBigMath = true;
+            return `(_owlBigCmp_${state.fileSlug}(${l}, ${r}) ${term.op} 0)`;
+          }
+          const comparable = lVal !== null && isComparableValue(lVal, state.globals, state.enumDefs, state.intMode);
           if (comparable) {
             return `(${l} ${term.op} ${r})`;
+          }
+          if (state.intMode === "big") {
+            state.needsBigDeepEqual = true;
+            const eq = `_owlBigDeepEqual_${state.fileSlug}(${l}, ${r})`;
+            return term.op === "==" ? eq : `!(${eq})`;
           }
           state.needsReflect = true;
           const eq = `reflect.DeepEqual(${l}, ${r})`;
@@ -1088,6 +1237,7 @@ function compileExpr(
         state.enumDefs,
         localTypeNames,
         state.emittedDecls,
+        state.intMode,
       );
       const fieldExpected = getRecordFieldExpectedTypes(resolvedAlias?.valueType ?? null);
       const activeFields = term.fields.filter((f) => !f.erased);
@@ -1101,7 +1251,7 @@ function compileExpr(
           const defs = activeFields.map((f) => {
             const fVal = inferCoreValue(f.val, valEnv, state.globals, state.enumDefs);
             const fGo = fVal
-              ? renderValueToGoType(fVal, localTypeNames, state.emittedDecls, state.enumDefs, env.length)
+              ? renderValueToGoType(fVal, localTypeNames, state.emittedDecls, state.enumDefs, env.length, state.intMode)
               : "any";
             return `${toGoExportedName(f.name)} ${fGo}`;
           });
@@ -1117,6 +1267,7 @@ function compileExpr(
               state.emittedDecls,
               state.enumDefs,
               env.length,
+              state.intMode,
             )
           : undefined;
         const valExpr = compileExpr(
@@ -1150,6 +1301,7 @@ function compileExpr(
             state.emittedDecls,
             state.globals,
             state.enumDefs,
+            state.intMode,
           ),
         );
       const tpClause = renderedTps.length > 0 ? `[${renderedTps.join(", ")}]` : "";
@@ -1216,7 +1368,7 @@ function compileExpr(
         }
         if (entry?.tag === "Fn") {
           const fnGlobals = entry.moduleGlobals ?? state.globals;
-          const classified = classifyFnParamsForGo(entry, fnGlobals, state.enumDefs);
+          const classified = classifyFnParamsForGo(entry, fnGlobals, state.enumDefs, state.intMode);
           const hasProps = entry.params.some((p) => p.isProp);
           const calleeGoName = hasProps
             ? `_owl_${toGoPrivateName(entry.name)}`
@@ -1236,6 +1388,7 @@ function compileExpr(
                   state.emittedDecls,
                   state.globals,
                   state.enumDefs,
+                  state.intMode,
                 ),
               );
               pEnv.push(evalCore(valEnv, state.globals, argCore));
@@ -1285,7 +1438,7 @@ function compileExpr(
         return compileExpr(term.body, [...env, nextSlot], state, localTypeNames, expectedType, expectedGoType);
       }
       const pName = makeFreshLocal(term.name, state.usedScopeNames, state.reservedGlobals);
-      const domGo = renderValueToGoType(domVal, localTypeNames, state.emittedDecls, state.enumDefs, env.length);
+      const domGo = renderValueToGoType(domVal, localTypeNames, state.emittedDecls, state.enumDefs, env.length, state.intMode);
       const nextSlot: CompileScopeSlot = {
         kind: "runtime",
         goExpr: pName,
@@ -1299,7 +1452,7 @@ function compileExpr(
         state.enumDefs,
       );
       const retGo = bodyTy
-        ? renderValueToGoType(bodyTy, localTypeNames, state.emittedDecls, state.enumDefs, env.length + 1)
+        ? renderValueToGoType(bodyTy, localTypeNames, state.emittedDecls, state.enumDefs, env.length + 1, state.intMode)
         : "any";
       const bodyLines = compileReturnLines(
         term.body,
@@ -1329,11 +1482,12 @@ function compileExpr(
               state.emittedDecls,
               state.globals,
               state.enumDefs,
+              state.intMode,
             )
           : (() => {
               const inf = inferCoreValue(term, valEnv, state.globals, state.enumDefs);
               return inf
-                ? renderValueToGoType(inf, localTypeNames, state.emittedDecls, state.enumDefs, env.length)
+                ? renderValueToGoType(inf, localTypeNames, state.emittedDecls, state.enumDefs, env.length, state.intMode)
                 : "any";
             })());
       const bodyLines = compileReturnLines(
@@ -1388,6 +1542,7 @@ function compileReturnLines(
         state.emittedDecls,
         state.globals,
         state.enumDefs,
+        state.intMode,
       );
       const rhsExpr = compileExpr(term.val, env, state, localTypeNames, term.ty, valGoTy);
       const nextSlot: CompileScopeSlot = {
@@ -1449,7 +1604,12 @@ function compileReturnLines(
         const succCase = term.cases.find((c) => c.variant === "Succ");
         const lines: string[] = [`${indent}${scrutVar} := ${scrutExpr}`];
         if (zeroCase) {
-          lines.push(`${indent}if ${scrutVar} == 0 {`);
+          if (state.intMode === "big") {
+            state.needsBigMath = true;
+            lines.push(`${indent}if _owlBigNorm_${state.fileSlug}(${scrutVar}).Sign() == 0 {`);
+          } else {
+            lines.push(`${indent}if ${scrutVar} == 0 {`);
+          }
           lines.push(
             ...compileReturnLines(
               zeroCase.body,
@@ -1481,7 +1641,12 @@ function compileReturnLines(
             expectedType,
             retGoType,
           );
-          lines.push(`${indent}${predVar} := ${scrutVar} - 1`);
+          if (state.intMode === "big") {
+            state.needsBigMath = true;
+            lines.push(`${indent}${predVar} := _owlBigNatSub_${state.fileSlug}(${scrutVar}, big.NewInt(1))`);
+          } else {
+            lines.push(`${indent}${predVar} := ${scrutVar} - 1`);
+          }
           if (!state.usedLocals.has(predVar)) {
             lines.push(`${indent}_ = ${predVar}`);
           }
@@ -1522,6 +1687,7 @@ function compileReturnLines(
             state.emittedDecls,
             state.globals,
             state.enumDefs,
+            state.intMode,
           ),
         );
       const tpClause = renderedTps.length > 0 ? `[${renderedTps.join(", ")}]` : "";
@@ -1550,7 +1716,7 @@ function compileReturnLines(
                 if (!unwrapped) continue;
                 const targetEd = resolveGoEnumDef(state.globals, state.enumDefs, unwrapped.enumName);
                 if (!targetEd) continue;
-                const rtArgs = getEnumRuntimeValueArgs(targetEd, state.globals, state.enumDefs, new Map(), state.emittedDecls);
+                const rtArgs = getEnumRuntimeValueArgs(targetEd, state.globals, state.enumDefs, new Map(), state.emittedDecls, state.intMode);
                 const targetIdx = fj - fi - 1;
                 for (const rta of rtArgs) {
                   const pat = unwrapped.typeArgs[rta.pos];
@@ -1592,7 +1758,8 @@ function compileReturnLines(
                   ? `__sub__${baseCall}__${implicitRecover.offset}`
                   : baseCall;
               if (implicitRecover.offset > 0n) {
-                state.needsNatSub = true;
+                if (state.intMode === "big") state.needsBigMath = true;
+                else state.needsNatSub = true;
               }
               const runtimeSlot: CompileScopeSlot = {
                 kind: "runtime",
@@ -1643,9 +1810,16 @@ function compileReturnLines(
           if (state.usedLocals.has(bv.localName)) {
             if (bv.rhsSuffix.startsWith("__sub__")) {
               const [, baseCall, offStr] = bv.rhsSuffix.split("__");
-              bindingsPrelude.push(
-                `${indent}  ${bv.localName} := _owlNatSub_${state.fileSlug}(${switchVar}${baseCall}, uint64(${offStr}))`,
-              );
+              if (state.intMode === "big") {
+                state.needsBigMath = true;
+                bindingsPrelude.push(
+                  `${indent}  ${bv.localName} := _owlBigNatSub_${state.fileSlug}(${switchVar}${baseCall}, big.NewInt(${offStr}))`,
+                );
+              } else {
+                bindingsPrelude.push(
+                  `${indent}  ${bv.localName} := _owlNatSub_${state.fileSlug}(${switchVar}${baseCall}, uint64(${offStr}))`,
+                );
+              }
             } else {
               bindingsPrelude.push(`${indent}  ${bv.localName} := ${switchVar}${bv.rhsSuffix}`);
             }
@@ -1960,7 +2134,7 @@ function emitTypeAliasGo(
         structFields.push({
           origName: f.name,
           goField: toGoExportedName(f.name),
-          goTy: renderValueToGoType(fVal, localTypeNames, emittedDecls, enumDefs, fEnv.length),
+          goTy: renderValueToGoType(fVal, localTypeNames, emittedDecls, enumDefs, fEnv.length, stateForRefinement.intMode),
           isProp: false,
           tyCore: f.ty,
         });
@@ -1996,17 +2170,29 @@ function emitTypeAliasGo(
       ];
       const predExpr = lowerPropTermToGoBool(propField.ty, predSlots, stateForRefinement, new Map());
       if (predExpr) {
+        const natGuard =
+          stateForRefinement.intMode === "big" && dataValTy.tag === "VPrimType" && dataValTy.kind === "Nat"
+            ? `_owlBigValidNat_${stateForRefinement.fileSlug}(${localArg})`
+            : null;
+        if (natGuard) {
+          stateForRefinement.needsBigMath = true;
+        }
+        const fullPred = natGuard ? `${natGuard} && (${predExpr})` : predExpr;
+        const storedArg =
+          stateForRefinement.intMode === "big" && dataValTy.tag === "VPrimType" && (dataValTy.kind === "Nat" || dataValTy.kind === "Int")
+            ? `_owlBigClone_${stateForRefinement.fileSlug}(${localArg})`
+            : localArg;
         lines.push("");
         lines.push(`func Check${goName}(${localArg} ${dataGoTy}) (${goName}, bool) {`);
-        lines.push(`\tif !(${predExpr}) {`);
+        lines.push(`\tif !(${fullPred}) {`);
         lines.push(`\t\treturn ${goName}{}, false`);
         lines.push("\t}");
-        lines.push(`\treturn ${goName}{${structFields[0]!.goField}: ${localArg}}, true`);
+        lines.push(`\treturn ${goName}{${structFields[0]!.goField}: ${storedArg}}, true`);
         lines.push("}");
       }
     }
   } else if (val.tag !== "VSort") {
-    const targetGo = renderValueToGoType(val, localTypeNames, emittedDecls, enumDefs, env.length);
+    const targetGo = renderValueToGoType(val, localTypeNames, emittedDecls, enumDefs, env.length, stateForRefinement.intMode);
     lines.push(`type ${goName}${tpClause} = ${targetGo}`);
   }
 
@@ -2030,6 +2216,7 @@ function emitEnumGo(
   globals: GlobalEnv,
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
   fileSlug: string,
+  intMode: GoIntMode,
   reservedGlobals: ReadonlySet<string>,
   sharedFlags: SharedGoFlags,
 ): string[] {
@@ -2058,7 +2245,7 @@ function emitEnumGo(
   const tpDecl = typeParamNames.length > 0 ? `[${typeParamNames.map((t) => `${t} any`).join(", ")}]` : "";
   const tpUse = typeParamNames.length > 0 ? `[${typeParamNames.join(", ")}]` : "";
   const markerParams = typeParamNames.join(", ");
-  const runtimeArgs = getEnumRuntimeValueArgs(ed, globals, enumDefs, localTypeNames, emittedDecls);
+  const runtimeArgs = getEnumRuntimeValueArgs(ed, globals, enumDefs, localTypeNames, emittedDecls, intMode);
 
   const lines: string[] = [
     `type ${goName}${tpDecl} interface {`,
@@ -2087,7 +2274,7 @@ function emitEnumGo(
     for (const f of v.fields) {
       const fVal = evalCore(curEnv, globals, f.ty);
       if (!f.implicit && !f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
-        const goTy = renderCoreToGoType(f.ty, curEnv, localTypeNames, emittedDecls, globals, enumDefs);
+        const goTy = renderCoreToGoType(f.ty, curEnv, localTypeNames, emittedDecls, globals, enumDefs, intMode);
         const goField = toGoExportedName(f.name);
         const goParam = makeFreshLocal(f.name, usedFieldParams, new Set());
         runtimeFields.push({ origName: f.name, goField, goParam, goTy });
@@ -2115,7 +2302,7 @@ function emitEnumGo(
         if (!unwrapped) continue;
         const targetEd = resolveGoEnumDef(globals, enumDefs, unwrapped.enumName);
         if (!targetEd) continue;
-        const rtArgs = getEnumRuntimeValueArgs(targetEd, globals, enumDefs, localTypeNames, emittedDecls);
+        const rtArgs = getEnumRuntimeValueArgs(targetEd, globals, enumDefs, localTypeNames, emittedDecls, intMode);
         const targetIdx = fj - fi - 1;
         for (const rta of rtArgs) {
           const pat = unwrapped.typeArgs[rta.pos];
@@ -2140,11 +2327,15 @@ function emitEnumGo(
                   ? pat.left.lit.value
                   : null;
             if (off !== null) {
-              sharedFlags.needsNatSub = true;
+              if (intMode === "big") sharedFlags.needsBigMath = true;
+              else sharedFlags.needsNatSub = true;
               const vName = makeFreshLocal(f.name, new Set(), reservedGlobals);
               implicitFieldPreludes.push({
                 varName: vName,
-                expr: `_owlNatSub_${fileSlug}(c.${goField}.${rta.methodName}(), uint64(${off}))`,
+                expr:
+                  intMode === "big"
+                    ? `_owlBigNatSub_${fileSlug}(c.${goField}.${rta.methodName}(), big.NewInt(${off}))`
+                    : `_owlNatSub_${fileSlug}(c.${goField}.${rta.methodName}(), uint64(${off}))`,
                 fieldIdx: slotIdx,
               });
               argSlotsCopy[slotIdx] = {
@@ -2179,23 +2370,15 @@ function emitEnumGo(
           ? v.returnIndices?.[ra.pos - ed.params.length]
           : undefined;
       if (idxTerm) {
-        const mState: EmitState = {
+        const mState = createEmitState(
           fileSlug,
+          intMode,
           globals,
           enumDefs,
           emittedDecls,
           reservedGlobals,
-          usedScopeNames: new Set(["c"]),
-          usedLocals: new Set(),
-          needsReflect: false,
-          needsNatAdd: false,
-          needsNatSub: false,
-          needsNatMul: false,
-          needsIntAdd: false,
-          needsIntSub: false,
-          needsIntMul: false,
-          needsIntNeg: false,
-        };
+          new Set(["c"]),
+        );
         const retBody = compileReturnLines(idxTerm, argSlotsCopy, mState, localTypeNames, "\t", undefined, ra.goTy);
         mergeFlags(sharedFlags, mState);
         const usedImplicitLines = implicitFieldPreludes
@@ -2243,8 +2426,20 @@ function lowerPropTermToGoBool(
       }
       const l = compileExpr(propTerm.left, slots, state, localTypeNames);
       const r = compileExpr(propTerm.right, slots, state, localTypeNames);
-      if (isComparableValue(tyVal, state.globals, state.enumDefs)) {
+      if (
+        state.intMode === "big" &&
+        tyVal.tag === "VPrimType" &&
+        (tyVal.kind === "Nat" || tyVal.kind === "Int")
+      ) {
+        state.needsBigMath = true;
+        return `(_owlBigCmp_${state.fileSlug}(${l}, ${r}) == 0)`;
+      }
+      if (isComparableValue(tyVal, state.globals, state.enumDefs, state.intMode)) {
         return `(${l} == ${r})`;
+      }
+      if (state.intMode === "big") {
+        state.needsBigDeepEqual = true;
+        return `_owlBigDeepEqual_${state.fileSlug}(${l}, ${r})`;
       }
       state.needsReflect = true;
       return `reflect.DeepEqual(${l}, ${r})`;
@@ -2276,6 +2471,7 @@ function classifyFnParamsForGo(
   def: GlobalFnDef,
   fnGlobals: GlobalEnv,
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  intMode: GoIntMode = "fixed",
 ): FnParamClassification {
   const innerBody = unwrapLamBody(def.body, def.params.length);
   const explicitDataIndices: number[] = [];
@@ -2312,7 +2508,7 @@ function classifyFnParamsForGo(
       if (!unwrapped) continue;
       const targetEd = resolveGoEnumDef(fnGlobals, enumDefs, unwrapped.enumName);
       if (!targetEd) continue;
-      const rtArgs = getEnumRuntimeValueArgs(targetEd, fnGlobals, enumDefs, new Map(), new Set());
+      const rtArgs = getEnumRuntimeValueArgs(targetEd, fnGlobals, enumDefs, new Map(), new Set(), intMode);
       const targetIdxInDp = pPos - 1 - i;
       for (const rta of rtArgs) {
         const pat = unwrapped.typeArgs[rta.pos];
@@ -2351,6 +2547,7 @@ function emitFnGo(
   reservedGlobals: ReadonlySet<string>,
   globalEnumDefs: ReadonlyMap<string, GlobalEnumDef>,
   fileSlug: string,
+  intMode: GoIntMode,
   sharedStateFlags: SharedGoFlags,
 ): string[] {
   const fnGlobals = def.moduleGlobals ?? new Map<string, GlobalEntry>();
@@ -2358,7 +2555,7 @@ function emitFnGo(
   const localTypeNames = new Map<number, string>();
   const typeParamNames: string[] = [];
   const usedScopeNames = new Set<string>();
-  const classified = classifyFnParamsForGo(def, fnGlobals, globalEnumDefs);
+  const classified = classifyFnParamsForGo(def, fnGlobals, globalEnumDefs, intMode);
 
   const paramSlots: CompileScopeSlot[] = [];
   const dataParams: Array<{
@@ -2421,6 +2618,7 @@ function emitFnGo(
         emittedDecls,
         fnGlobals,
         globalEnumDefs,
+        intMode,
       );
       const nv = makeNeutralVar(i, p.name, domVal);
       env.push(nv);
@@ -2455,29 +2653,22 @@ function emitFnGo(
     emittedDecls,
     fnGlobals,
     globalEnumDefs,
+    intMode,
   );
   const goName = toGoExportedName(def.name);
   const internalName = `_owl_${toGoPrivateName(def.name)}`;
   const tpDecl = typeParamNames.length > 0 ? `[${typeParamNames.map((t) => `${t} any`).join(", ")}]` : "";
   const tpUse = typeParamNames.length > 0 ? `[${typeParamNames.join(", ")}]` : "";
 
-  const emitState: EmitState = {
+  const emitState = createEmitState(
     fileSlug,
-    globals: fnGlobals,
-    enumDefs: globalEnumDefs,
+    intMode,
+    fnGlobals,
+    globalEnumDefs,
     emittedDecls,
     reservedGlobals,
     usedScopeNames,
-    usedLocals: new Set(),
-    needsReflect: false,
-    needsNatAdd: false,
-    needsNatSub: false,
-    needsNatMul: false,
-    needsIntAdd: false,
-    needsIntSub: false,
-    needsIntMul: false,
-    needsIntNeg: false,
-  };
+  );
 
   const innerBody = unwrapLamBody(def.body, def.params.length);
   const bodyLines = compileReturnLines(
@@ -2496,10 +2687,17 @@ function emitFnGo(
     const srcGo = paramIndexToGoName.get(ri.sourceParamIdx)!;
     emitState.usedLocals.add(srcGo);
     if (ri.offset > 0n) {
-      emitState.needsNatSub = true;
-      recoveredPrelude.push(
-        `\t${ri.goLocal} := _owlNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), uint64(${ri.offset}))`,
-      );
+      if (intMode === "big") {
+        emitState.needsBigMath = true;
+        recoveredPrelude.push(
+          `\t${ri.goLocal} := _owlBigNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), big.NewInt(${ri.offset}))`,
+        );
+      } else {
+        emitState.needsNatSub = true;
+        recoveredPrelude.push(
+          `\t${ri.goLocal} := _owlNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), uint64(${ri.offset}))`,
+        );
+      }
     } else {
       recoveredPrelude.push(`\t${ri.goLocal} := ${srcGo}.${ri.methodName}()`);
     }
@@ -2563,10 +2761,17 @@ function emitFnGo(
       const srcGo = paramIndexToGoName.get(ri.sourceParamIdx)!;
       propState.usedLocals.add(srcGo);
       if (ri.offset > 0n) {
-        propState.needsNatSub = true;
-        propRecoveredPrelude.push(
-          `\t${ri.goLocal} := _owlNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), uint64(${ri.offset}))`,
-        );
+        if (intMode === "big") {
+          propState.needsBigMath = true;
+          propRecoveredPrelude.push(
+            `\t${ri.goLocal} := _owlBigNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), big.NewInt(${ri.offset}))`,
+          );
+        } else {
+          propState.needsNatSub = true;
+          propRecoveredPrelude.push(
+            `\t${ri.goLocal} := _owlNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), uint64(${ri.offset}))`,
+          );
+        }
       } else {
         propRecoveredPrelude.push(`\t${ri.goLocal} := ${srcGo}.${ri.methodName}()`);
       }
@@ -2577,9 +2782,26 @@ function emitFnGo(
     const gatedParams = paramSig ? `${paramSig}, ${prfParam} ${proofName}${tpUse}` : `${prfParam} ${proofName}${tpUse}`;
     lines.push(`func ${goName}${tpDecl}(${gatedParams}) ${retGo} {`);
     const mismatchConds: string[] = [`!${prfParam}._owlVerifiedByKernel`];
+    const natValidConds: string[] = [];
     for (const dp of dataParams) {
-      if (isComparableValue(dp.valTy, fnGlobals, globalEnumDefs)) {
+      if (intMode === "big" && dp.valTy.tag === "VPrimType" && dp.valTy.kind === "Nat") {
+        emitState.needsBigMath = true;
+        propState.needsBigMath = true;
+        natValidConds.push(`_owlBigValidNat_${fileSlug}(${dp.goParam})`);
+        mismatchConds.push(`!_owlBigValidNat_${fileSlug}(${dp.goParam})`);
+      }
+      if (
+        intMode === "big" &&
+        dp.valTy.tag === "VPrimType" &&
+        (dp.valTy.kind === "Nat" || dp.valTy.kind === "Int")
+      ) {
+        emitState.needsBigMath = true;
+        mismatchConds.push(`_owlBigCmp_${fileSlug}(${prfParam}.${dp.proofField}, ${dp.goParam}) != 0`);
+      } else if (isComparableValue(dp.valTy, fnGlobals, globalEnumDefs, intMode)) {
         mismatchConds.push(`${prfParam}.${dp.proofField} != ${dp.goParam}`);
+      } else if (intMode === "big") {
+        emitState.needsBigDeepEqual = true;
+        mismatchConds.push(`!_owlBigDeepEqual_${fileSlug}(${prfParam}.${dp.proofField}, ${dp.goParam})`);
       } else {
         emitState.needsReflect = true;
         mismatchConds.push(`!reflect.DeepEqual(${prfParam}.${dp.proofField}, ${dp.goParam})`);
@@ -2610,12 +2832,30 @@ function emitFnGo(
           lines.push(`\t_ = ${dp.goParam}`);
         }
       }
-      if (boolChecks.length > 0) {
-        lines.push(`\tif !(${boolChecks.join(" && ")}) {`);
+      const allCheckConds = [...natValidConds, ...boolChecks];
+      if (allCheckConds.length > 0) {
+        lines.push(`\tif !(${allCheckConds.join(" && ")}) {`);
         lines.push(`\t\treturn ${proofName}${tpUse}{}, false`);
         lines.push("\t}");
       }
-      const fieldInits = ["_owlVerifiedByKernel: true", ...dataParams.map((d) => `${d.proofField}: ${d.goParam}`)];
+      const fieldInits = [
+        "_owlVerifiedByKernel: true",
+        ...dataParams.map((d) => {
+          if (
+            intMode === "big" &&
+            d.valTy.tag === "VPrimType" &&
+            (d.valTy.kind === "Nat" || d.valTy.kind === "Int")
+          ) {
+            emitState.needsBigMath = true;
+            return `${d.proofField}: _owlBigClone_${fileSlug}(${d.goParam})`;
+          }
+          if (intMode === "big" && !isComparableValue(d.valTy, fnGlobals, globalEnumDefs, intMode)) {
+            emitState.needsBigDeepEqual = true;
+            return `${d.proofField}: _owlBigCloneAny_${fileSlug}(${d.goParam})`;
+          }
+          return `${d.proofField}: ${d.goParam}`;
+        }),
+      ];
       lines.push(`\treturn ${proofName}${tpUse}{${fieldInits.join(", ")}}, true`);
       lines.push("}");
 
@@ -2641,6 +2881,7 @@ export function generateGoFromPrograms(
   options?: GenerateGoOptions,
 ): string {
   const pkgName = sanitizeGoPackageIdent(options?.packageName ?? "owlgen");
+  const intMode: GoIntMode = options?.intMode ?? "fixed";
   const fileSlug = (options?.fileSlug ?? sanitizeFileSlug(options?.sourceName ?? "owl")).replace(
     /[^A-Za-z0-9_]/g,
     "_",
@@ -2671,33 +2912,16 @@ export function generateGoFromPrograms(
     }
   }
 
-  const sharedFlags: SharedGoFlags = {
-    needsReflect: false,
-    needsNatAdd: false,
-    needsNatSub: false,
-    needsNatMul: false,
-    needsIntAdd: false,
-    needsIntSub: false,
-    needsIntMul: false,
-    needsIntNeg: false,
-  };
-  const refCheckState: EmitState = {
+  const sharedFlags = createEmptySharedFlags();
+  const refCheckState = createEmitState(
     fileSlug,
-    globals: collected.globals,
-    enumDefs: collected.enumDefs,
+    intMode,
+    collected.globals,
+    collected.enumDefs,
     emittedDecls,
     reservedGlobals,
-    usedScopeNames: new Set(),
-    usedLocals: new Set(),
-    needsReflect: false,
-    needsNatAdd: false,
-    needsNatSub: false,
-    needsNatMul: false,
-    needsIntAdd: false,
-    needsIntSub: false,
-    needsIntMul: false,
-    needsIntNeg: false,
-  };
+    new Set(),
+  );
 
   const declChunks: string[][] = [];
   for (const canonName of collected.emitOrder) {
@@ -2720,6 +2944,7 @@ export function generateGoFromPrograms(
         collected.globals,
         collected.enumDefs,
         fileSlug,
+        intMode,
         reservedGlobals,
         sharedFlags,
       );
@@ -2731,6 +2956,7 @@ export function generateGoFromPrograms(
         reservedGlobals,
         collected.enumDefs,
         fileSlug,
+        intMode,
         sharedFlags,
       );
       if (lines.length > 0) declChunks.push(lines);
@@ -2756,10 +2982,13 @@ export function generateGoFromPrograms(
   headerLines.push(`package ${pkgName}`);
 
   const imports: string[] = [];
+  if (sharedFlags.needsBigMath || sharedFlags.needsBigDeepEqual) {
+    imports.push('"math/big"');
+  }
   if (sharedFlags.needsNatAdd || sharedFlags.needsNatMul) {
     imports.push('"math/bits"');
   }
-  if (sharedFlags.needsReflect) {
+  if (sharedFlags.needsReflect || sharedFlags.needsBigDeepEqual) {
     imports.push('"reflect"');
   }
   if (imports.length === 1) {
@@ -2774,6 +3003,192 @@ export function generateGoFromPrograms(
     headerLines.push(")");
   }
 
+  if (sharedFlags.needsBigMath || sharedFlags.needsBigDeepEqual) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlBigNorm_${fileSlug}(x *big.Int) *big.Int {`,
+      "\tif x == nil {",
+      "\t\treturn new(big.Int)",
+      "\t}",
+      "\treturn x",
+      "}",
+      "",
+      `func _owlBigClone_${fileSlug}(x *big.Int) *big.Int {`,
+      "\tif x == nil {",
+      "\t\treturn new(big.Int)",
+      "\t}",
+      "\treturn new(big.Int).Set(x)",
+      "}",
+      "",
+      `func _owlBigValidNat_${fileSlug}(x *big.Int) bool {`,
+      "\treturn x != nil && x.Sign() >= 0",
+      "}",
+      "",
+      `func _owlBigLit_${fileSlug}(s string) *big.Int {`,
+      "\tv, ok := new(big.Int).SetString(s, 10)",
+      "\tif !ok {",
+      '\t\tpanic("[Owl Arithmetic Error] invalid big.Int literal")',
+      "\t}",
+      "\treturn v",
+      "}",
+      "",
+      `func _owlBigCmp_${fileSlug}(a, b *big.Int) int {`,
+      `\treturn _owlBigNorm_${fileSlug}(a).Cmp(_owlBigNorm_${fileSlug}(b))`,
+      "}",
+      "",
+      `func _owlBigAdd_${fileSlug}(a, b *big.Int) *big.Int {`,
+      `\treturn new(big.Int).Add(_owlBigNorm_${fileSlug}(a), _owlBigNorm_${fileSlug}(b))`,
+      "}",
+      "",
+      `func _owlBigSub_${fileSlug}(a, b *big.Int) *big.Int {`,
+      `\treturn new(big.Int).Sub(_owlBigNorm_${fileSlug}(a), _owlBigNorm_${fileSlug}(b))`,
+      "}",
+      "",
+      `func _owlBigNatSub_${fileSlug}(a, b *big.Int) *big.Int {`,
+      `\tan := _owlBigNorm_${fileSlug}(a)`,
+      `\tbn := _owlBigNorm_${fileSlug}(b)`,
+      "\tif an.Cmp(bn) <= 0 {",
+      "\t\treturn new(big.Int)",
+      "\t}",
+      "\treturn new(big.Int).Sub(an, bn)",
+      "}",
+      "",
+      `func _owlBigMul_${fileSlug}(a, b *big.Int) *big.Int {`,
+      `\treturn new(big.Int).Mul(_owlBigNorm_${fileSlug}(a), _owlBigNorm_${fileSlug}(b))`,
+      "}",
+      "",
+      `func _owlBigNeg_${fileSlug}(a *big.Int) *big.Int {`,
+      `\treturn new(big.Int).Neg(_owlBigNorm_${fileSlug}(a))`,
+      "}",
+      "",
+      `func _owlBigDiv_${fileSlug}(a, b *big.Int) *big.Int {`,
+      `\tbn := _owlBigNorm_${fileSlug}(b)`,
+      "\tif bn.Sign() == 0 {",
+      "\t\treturn new(big.Int)",
+      "\t}",
+      `\treturn new(big.Int).Div(_owlBigNorm_${fileSlug}(a), bn)`,
+      "}",
+      "",
+      `func _owlBigMod_${fileSlug}(a, b *big.Int) *big.Int {`,
+      `\tan := _owlBigNorm_${fileSlug}(a)`,
+      `\tbn := _owlBigNorm_${fileSlug}(b)`,
+      "\tif bn.Sign() == 0 {",
+      "\t\treturn new(big.Int).Set(an)",
+      "\t}",
+      "\treturn new(big.Int).Mod(an, bn)",
+      "}",
+    );
+  }
+  if (sharedFlags.needsBigDeepEqual) {
+    headerLines.push("");
+    headerLines.push(
+      `var _owlBigIntType_${fileSlug} = reflect.TypeOf((*big.Int)(nil))`,
+      "",
+      `func _owlBigDeepEqual_${fileSlug}(a, b any) bool {`,
+      `\treturn _owlBigDeepEqualVal_${fileSlug}(reflect.ValueOf(a), reflect.ValueOf(b))`,
+      "}",
+      "",
+      `func _owlBigDeepEqualVal_${fileSlug}(va, vb reflect.Value) bool {`,
+      "\tif !va.IsValid() || !vb.IsValid() {",
+      "\t\treturn va.IsValid() == vb.IsValid()",
+      "\t}",
+      "\tfor va.Kind() == reflect.Interface {",
+      "\t\tif va.IsNil() { va = reflect.Value{}; break }",
+      "\t\tva = va.Elem()",
+      "\t}",
+      "\tfor vb.Kind() == reflect.Interface {",
+      "\t\tif vb.IsNil() { vb = reflect.Value{}; break }",
+      "\t\tvb = vb.Elem()",
+      "\t}",
+      "\tif !va.IsValid() || !vb.IsValid() {",
+      "\t\treturn va.IsValid() == vb.IsValid()",
+      "\t}",
+      "\tif va.Type() != vb.Type() {",
+      "\t\treturn false",
+      "\t}",
+      `\tif va.Type() == _owlBigIntType_${fileSlug} {`,
+      `\t\treturn _owlBigCmp_${fileSlug}(va.Interface().(*big.Int), vb.Interface().(*big.Int)) == 0`,
+      "\t}",
+      "\tswitch va.Kind() {",
+      "\tcase reflect.Ptr:",
+      "\t\tif va.IsNil() || vb.IsNil() {",
+      "\t\t\treturn va.IsNil() == vb.IsNil()",
+      "\t\t}",
+      `\t\treturn _owlBigDeepEqualVal_${fileSlug}(va.Elem(), vb.Elem())`,
+      "\tcase reflect.Struct:",
+      "\t\tfor i := 0; i < va.NumField(); i++ {",
+      `\t\t\tif !_owlBigDeepEqualVal_${fileSlug}(va.Field(i), vb.Field(i)) {`,
+      "\t\t\t\treturn false",
+      "\t\t\t}",
+      "\t\t}",
+      "\t\treturn true",
+      "\tcase reflect.Slice, reflect.Array:",
+      "\t\tif va.Len() != vb.Len() {",
+      "\t\t\treturn false",
+      "\t\t}",
+      "\t\tfor i := 0; i < va.Len(); i++ {",
+      `\t\t\tif !_owlBigDeepEqualVal_${fileSlug}(va.Index(i), vb.Index(i)) {`,
+      "\t\t\t\treturn false",
+      "\t\t\t}",
+      "\t\t}",
+      "\t\treturn true",
+      "\tdefault:",
+      "\t\tif va.CanInterface() && vb.CanInterface() {",
+      "\t\t\treturn reflect.DeepEqual(va.Interface(), vb.Interface())",
+      "\t\t}",
+      "\t\treturn reflect.DeepEqual(va, vb)",
+      "\t}",
+      "}",
+      "",
+      `func _owlBigCloneAny_${fileSlug}[T any](v T) T {`,
+      `\tcloned := _owlBigCloneVal_${fileSlug}(reflect.ValueOf(v))`,
+      "\tif !cloned.IsValid() {",
+      "\t\tvar zero T",
+      "\t\treturn zero",
+      "\t}",
+      "\treturn cloned.Interface().(T)",
+      "}",
+      "",
+      `func _owlBigCloneVal_${fileSlug}(v reflect.Value) reflect.Value {`,
+      "\tif !v.IsValid() {",
+      "\t\treturn v",
+      "\t}",
+      `\tif v.Type() == _owlBigIntType_${fileSlug} {`,
+      `\t\treturn reflect.ValueOf(_owlBigClone_${fileSlug}(v.Interface().(*big.Int)))`,
+      "\t}",
+      "\tswitch v.Kind() {",
+      "\tcase reflect.Interface:",
+      "\t\tif v.IsNil() { return v }",
+      `\t\tinner := _owlBigCloneVal_${fileSlug}(v.Elem())`,
+      "\t\tout := reflect.New(v.Type()).Elem()",
+      "\t\tout.Set(inner)",
+      "\t\treturn out",
+      "\tcase reflect.Ptr:",
+      "\t\tif v.IsNil() { return v }",
+      "\t\tout := reflect.New(v.Type().Elem())",
+      `\t\tout.Elem().Set(_owlBigCloneVal_${fileSlug}(v.Elem()))`,
+      "\t\treturn out",
+      "\tcase reflect.Struct:",
+      "\t\tout := reflect.New(v.Type()).Elem()",
+      "\t\tfor i := 0; i < v.NumField(); i++ {",
+      "\t\t\tif out.Field(i).CanSet() {",
+      `\t\t\t\tout.Field(i).Set(_owlBigCloneVal_${fileSlug}(v.Field(i)))`,
+      "\t\t\t}",
+      "\t\t}",
+      "\t\treturn out",
+      "\tcase reflect.Slice:",
+      "\t\tif v.IsNil() { return v }",
+      "\t\tout := reflect.MakeSlice(v.Type(), v.Len(), v.Len())",
+      "\t\tfor i := 0; i < v.Len(); i++ {",
+      `\t\t\tout.Index(i).Set(_owlBigCloneVal_${fileSlug}(v.Index(i)))`,
+      "\t\t}",
+      "\t\treturn out",
+      "\tdefault:",
+      "\t\treturn v",
+      "\t}",
+      "}",
+    );
+  }
   if (sharedFlags.needsNatAdd) {
     headerLines.push("");
     headerLines.push(
@@ -2806,6 +3221,28 @@ export function generateGoFromPrograms(
       '\t\tpanic("[Owl Arithmetic Overflow] uint64 multiplication overflow")',
       "\t}",
       "\treturn lo",
+      "}",
+    );
+  }
+  if (sharedFlags.needsNatDiv) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlNatDiv_${fileSlug}(a, b uint64) uint64 {`,
+      "\tif b == 0 {",
+      "\t\treturn 0",
+      "\t}",
+      "\treturn a / b",
+      "}",
+    );
+  }
+  if (sharedFlags.needsNatMod) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlNatMod_${fileSlug}(a, b uint64) uint64 {`,
+      "\tif b == 0 {",
+      "\t\treturn a",
+      "\t}",
+      "\treturn a % b",
       "}",
     );
   }
@@ -2854,6 +3291,49 @@ export function generateGoFromPrograms(
       '\t\tpanic("[Owl Arithmetic Overflow] int64 multiplication overflow")',
       "\t}",
       "\treturn res",
+      "}",
+    );
+  }
+  if (sharedFlags.needsIntDiv) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlIntDiv_${fileSlug}(a, b int64) int64 {`,
+      "\tif b == 0 {",
+      "\t\treturn 0",
+      "\t}",
+      "\tif a == -1<<63 && b == -1 {",
+      '\t\tpanic("[Owl Arithmetic Overflow] int64 division overflow")',
+      "\t}",
+      "\tq := a / b",
+      "\tr := a % b",
+      "\tif r < 0 {",
+      "\t\tif b > 0 {",
+      "\t\t\treturn q - 1",
+      "\t\t}",
+      "\t\treturn q + 1",
+      "\t}",
+      "\treturn q",
+      "}",
+    );
+  }
+  if (sharedFlags.needsIntMod) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlIntMod_${fileSlug}(a, b int64) int64 {`,
+      "\tif b == 0 {",
+      "\t\treturn a",
+      "\t}",
+      "\tif a == -1<<63 && b == -1 {",
+      "\t\treturn 0",
+      "\t}",
+      "\tr := a % b",
+      "\tif r < 0 {",
+      "\t\tif b < 0 {",
+      "\t\t\treturn r - b",
+      "\t\t}",
+      "\t\treturn r + b",
+      "\t}",
+      "\treturn r",
       "}",
     );
   }
@@ -2917,11 +3397,13 @@ export function compileHooFileToGo(
   options?: {
     readonly packageName?: string;
     readonly sourceOverrides?: ReadonlyMap<string, string>;
+    readonly intMode?: GoIntMode;
   },
 ): HooToGoCompileResult {
   const absPath = path.resolve(hooFilePath);
   const sourceText = options?.sourceOverrides?.get(absPath) ?? fs.readFileSync(absPath, "utf8");
   const pkgName = resolveGoPackageName(absPath, sourceText, options?.packageName);
+  const intMode = resolveGoIntMode(sourceText, options?.intMode);
   const meta = loadHooModule(
     absPath,
     options?.sourceOverrides ? { sourceOverrides: options.sourceOverrides } : undefined,
@@ -2936,6 +3418,7 @@ export function compileHooFileToGo(
     sourceName: path.basename(absPath),
     fileSlug: sanitizeFileSlug(absPath),
     externalSamePkgNames,
+    intMode,
   });
   return {
     goCode,
@@ -3042,6 +3525,7 @@ export function compileGoInlineFileToGo(
   options?: {
     readonly packageName?: string;
     readonly sourceOverrides?: ReadonlyMap<string, string>;
+    readonly intMode?: GoIntMode;
   },
 ): GoInlineCompileResult {
   const absPath = path.resolve(goFilePath);
@@ -3049,6 +3533,10 @@ export function compileGoInlineFileToGo(
   const goSource = options?.sourceOverrides?.get(absPath) ?? fs.readFileSync(absPath, "utf8");
   const pkgName = resolveGoPackageName(absPath, goSource, options?.packageName);
   const { regions, programs } = analyzeGoInlineRegions(absPath, goSource, options?.sourceOverrides);
+  const intMode = resolveGoIntMode(
+    `${regions.map((r) => r.code).join("\n")}\n${goSource}`,
+    options?.intMode,
+  );
   const externalSamePkgNames = collectSiblingHooPackageSymbols(
     baseDir,
     null,
@@ -3060,6 +3548,7 @@ export function compileGoInlineFileToGo(
     sourceName: path.basename(absPath),
     fileSlug: sanitizeFileSlug(absPath),
     externalSamePkgNames,
+    intMode,
   });
 
   const usesHooInline = regions.some((r) => r.callee === "hooInline");

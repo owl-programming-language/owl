@@ -19,6 +19,8 @@ export type TokenKind =
   | "Plus"
   | "Minus"
   | "Star"
+  | "Slash"
+  | "Percent"
   | "Bang"
   | "Eq"
   | "Colon"
@@ -303,6 +305,8 @@ export function tokenize(source: string): Token[] {
       "+": "Plus",
       "-": "Minus",
       "*": "Star",
+      "/": "Slash",
+      "%": "Percent",
       "!": "Bang",
       "=": "Eq",
       ":": "Colon",

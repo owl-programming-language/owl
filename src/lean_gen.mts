@@ -525,10 +525,10 @@ function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = " 
     case "Refl":
       if (ctx.defNames.length > 0) {
         return [
-          `${indent}first | rfl | ((try simp only [${ctx.defNames.join(", ")}] at *); first | rfl | omega | decide)`,
+          `${indent}first | rfl | ((try simp only [${ctx.defNames.join(", ")}] at *); first | rfl | simp | omega | decide)`,
         ];
       }
-      return [`${indent}first | rfl | omega | decide`];
+      return [`${indent}first | rfl | simp | omega | decide`];
     case "Linear": {
       const lines: string[] = [];
       if (ctx.defNames.length > 0) {

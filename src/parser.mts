@@ -665,9 +665,19 @@ class Parser {
 
   private parseMultiplicative(): SurfaceExpr {
     let left = this.parseUnary();
-    while (this.match("Star")) {
-      const right = this.parseUnary();
-      left = { tag: "BinOp", op: "*", left, right, span: left.span };
+    while (true) {
+      if (this.match("Star")) {
+        const right = this.parseUnary();
+        left = { tag: "BinOp", op: "*", left, right, span: left.span };
+      } else if (this.match("Slash")) {
+        const right = this.parseUnary();
+        left = { tag: "BinOp", op: "/", left, right, span: left.span };
+      } else if (this.match("Percent")) {
+        const right = this.parseUnary();
+        left = { tag: "BinOp", op: "%", left, right, span: left.span };
+      } else {
+        break;
+      }
     }
     return left;
   }

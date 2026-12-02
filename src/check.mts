@@ -553,7 +553,7 @@ function inferNeutralValueType(ctx: CheckCtx, val: Value): VType | null {
   }
   if (val.neu.tag === "NBin") {
     const op = val.neu.op;
-    if (op === "+" || op === "-" || op === "*") {
+    if (op === "+" || op === "-" || op === "*" || op === "/" || op === "%") {
       return {
         tag: "VPrimType",
         kind: val.neu.domainKind === "Nat" || val.neu.domainKind === "Int" || val.neu.domainKind === "String"
@@ -4494,7 +4494,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
 
     case "BinOp": {
       const { op } = expr;
-      if (op === "+" || op === "-" || op === "*") {
+      if (op === "+" || op === "-" || op === "*" || op === "/" || op === "%") {
         if (op === "+") {
           const lInf = infer(ctx, expr.left);
           if (lInf.ty.tag === "VPrimType" && lInf.ty.kind === "String") {

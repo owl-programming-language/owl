@@ -1,6 +1,6 @@
 {
   "name": "@owl-lang/owl",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "The Owl Programming Language — inline verified CIC guardrails and proof-erased pellets for TypeScript and Go.",
   "keywords": [
     "owl",

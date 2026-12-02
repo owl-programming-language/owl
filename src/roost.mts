@@ -9,10 +9,12 @@ export interface RoostConfig {
   };
   readonly cast: {
     readonly dts: boolean;
+    readonly ts: boolean;
     readonly go: boolean;
     readonly pelletIr: boolean;
     readonly lean: boolean;
     readonly goPackage?: string;
+    readonly goInt?: "fixed" | "big";
   };
 }
 
@@ -25,11 +27,12 @@ export function DEFAULT_ROOST_TOML(projectName: string): string {
   return [
     "[roost]",
     `name = ${JSON.stringify(projectName)}`,
-    'version = "0.1.0"',
+    'version = "0.2.0"',
     'include = ["."]',
     "",
     "[cast]",
     "dts = true",
+    "ts = false",
     "go = true",
     "pellet_ir = false",
     "lean = false",
@@ -133,13 +136,15 @@ function parseTomlBool(raw: string): boolean {
 
 export function parseRoostToml(text: string): RoostConfig {
   let name = "owl-project";
-  let version = "0.1.0";
+  let version = "0.2.0";
   let include: string[] = ["."];
   let dts = true;
+  let ts = false;
   let go = true;
   let pelletIr = false;
   let lean = false;
   let goPackage: string | undefined;
+  let goInt: "fixed" | "big" | undefined;
 
   let section = "";
   const rawLines = text.split(/\r?\n/);
@@ -177,10 +182,18 @@ export function parseRoostToml(text: string): RoostConfig {
       else if (key === "include") include = parseTomlStringArray(val);
     } else if (section === "cast") {
       if (key === "dts") dts = parseTomlBool(val);
+      else if (key === "ts") ts = parseTomlBool(val);
       else if (key === "go") go = parseTomlBool(val);
       else if (key === "pellet_ir" || key === "pelletIr") pelletIr = parseTomlBool(val);
       else if (key === "lean") lean = parseTomlBool(val);
       else if (key === "go_package" || key === "goPackage") goPackage = parseTomlString(val);
+      else if (key === "go_int" || key === "goInt") {
+        const rawMode = parseTomlString(val);
+        if (rawMode !== "fixed" && rawMode !== "big") {
+          throw new Error(`Invalid cast.go_int value '${rawMode}' (expected "fixed" or "big")`);
+        }
+        goInt = rawMode;
+      }
     }
   }
 
@@ -188,10 +201,12 @@ export function parseRoostToml(text: string): RoostConfig {
     roost: { name, version, include },
     cast: {
       dts,
+      ts,
       go,
       pelletIr,
       lean,
       ...(goPackage !== undefined ? { goPackage } : {}),
+      ...(goInt !== undefined ? { goInt } : {}),
     },
   };
 }

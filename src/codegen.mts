@@ -1,6 +1,15 @@
 import type { CoreTerm } from "./ast.mts";
 import type { CheckedProgram } from "./check.mts";
-import type { GlobalEntry, GlobalEnumDef, GlobalEnv, GlobalFnDef } from "./nbe.mts";
+import {
+  owlIntDiv,
+  owlIntMod,
+  owlNatDiv,
+  owlNatMod,
+  type GlobalEntry,
+  type GlobalEnumDef,
+  type GlobalEnv,
+  type GlobalFnDef,
+} from "./nbe.mts";
 
 const OWL_TYPE_ARGS = Symbol("owl.typeArgs");
 
@@ -368,6 +377,14 @@ function evalRuntime(
         }
         case "*":
           return (l as bigint) * (r as bigint);
+        case "/":
+          return term.domainKind === "Nat"
+            ? owlNatDiv(l as bigint, r as bigint)
+            : owlIntDiv(l as bigint, r as bigint);
+        case "%":
+          return term.domainKind === "Nat"
+            ? owlNatMod(l as bigint, r as bigint)
+            : owlIntMod(l as bigint, r as bigint);
         case "==":
           return deepEqual(l, r);
         case "!=":

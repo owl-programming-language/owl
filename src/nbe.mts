@@ -649,6 +649,25 @@ function evalUnary(op: "!" | "-", val: Value): Value {
   throw new Error(`Invalid unary op '${op}' on ${val.tag}`);
 }
 
+export function owlNatDiv(a: bigint, b: bigint): bigint {
+  return b === 0n ? 0n : a / b;
+}
+
+export function owlNatMod(a: bigint, b: bigint): bigint {
+  return b === 0n ? a : a % b;
+}
+
+export function owlIntMod(a: bigint, b: bigint): bigint {
+  if (b === 0n) return a;
+  const r = a % b;
+  return r < 0n ? r + (b < 0n ? -b : b) : r;
+}
+
+export function owlIntDiv(a: bigint, b: bigint): bigint {
+  if (b === 0n) return 0n;
+  return (a - owlIntMod(a, b)) / b;
+}
+
 export function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, right: Value): Value {
   // Concrete Nat
   if (left.tag === "VNat" && right.tag === "VNat") {
@@ -661,6 +680,10 @@ export function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, 
         return { tag: "VNat", value: a >= b ? a - b : 0n };
       case "*":
         return { tag: "VNat", value: a * b };
+      case "/":
+        return { tag: "VNat", value: owlNatDiv(a, b) };
+      case "%":
+        return { tag: "VNat", value: owlNatMod(a, b) };
       case "==":
         return { tag: "VBool", value: a === b };
       case "!=":
@@ -687,6 +710,10 @@ export function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, 
         return { tag: "VInt", value: a - b };
       case "*":
         return { tag: "VInt", value: a * b };
+      case "/":
+        return { tag: "VInt", value: owlIntDiv(a, b) };
+      case "%":
+        return { tag: "VInt", value: owlIntMod(a, b) };
       case "==":
         return { tag: "VBool", value: a === b };
       case "!=":
@@ -751,6 +778,7 @@ export function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, 
   }
   if (domainKind === "Nat" && op === "-") {
     if (right.tag === "VNat" && right.value === 0n) return left;
+    if (conv(0, left, right, true)) return { tag: "VNat", value: 0n };
   }
   if (domainKind === "Nat" && op === "*") {
     if ((left.tag === "VNat" && left.value === 0n) || (right.tag === "VNat" && right.value === 0n)) {
@@ -759,12 +787,24 @@ export function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, 
     if (left.tag === "VNat" && left.value === 1n) return right;
     if (right.tag === "VNat" && right.value === 1n) return left;
   }
+  if (domainKind === "Nat" && op === "/") {
+    if ((left.tag === "VNat" && left.value === 0n) || (right.tag === "VNat" && right.value === 0n)) {
+      return { tag: "VNat", value: 0n };
+    }
+    if (right.tag === "VNat" && right.value === 1n) return left;
+  }
+  if (domainKind === "Nat" && op === "%") {
+    if (left.tag === "VNat" && left.value === 0n) return { tag: "VNat", value: 0n };
+    if (right.tag === "VNat" && right.value === 0n) return left;
+    if (right.tag === "VNat" && right.value === 1n) return { tag: "VNat", value: 0n };
+  }
   if (domainKind === "Int" && op === "+") {
     if (left.tag === "VInt" && left.value === 0n) return right;
     if (right.tag === "VInt" && right.value === 0n) return left;
   }
   if (domainKind === "Int" && op === "-") {
     if (right.tag === "VInt" && right.value === 0n) return left;
+    if (conv(0, left, right, true)) return { tag: "VInt", value: 0n };
   }
   if (domainKind === "Int" && op === "*") {
     if ((left.tag === "VInt" && left.value === 0n) || (right.tag === "VInt" && right.value === 0n)) {
@@ -772,6 +812,17 @@ export function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, 
     }
     if (left.tag === "VInt" && left.value === 1n) return right;
     if (right.tag === "VInt" && right.value === 1n) return left;
+  }
+  if (domainKind === "Int" && op === "/") {
+    if ((left.tag === "VInt" && left.value === 0n) || (right.tag === "VInt" && right.value === 0n)) {
+      return { tag: "VInt", value: 0n };
+    }
+    if (right.tag === "VInt" && right.value === 1n) return left;
+  }
+  if (domainKind === "Int" && op === "%") {
+    if (left.tag === "VInt" && left.value === 0n) return { tag: "VInt", value: 0n };
+    if (right.tag === "VInt" && right.value === 0n) return left;
+    if (right.tag === "VInt" && right.value === 1n) return { tag: "VInt", value: 0n };
   }
 
   // Structural equality / inequality on Enums and Records
@@ -1512,6 +1563,8 @@ function binPrecedence(op: CoreBinOpKind): number {
     case "-":
       return 4;
     case "*":
+    case "/":
+    case "%":
       return 5;
   }
 }

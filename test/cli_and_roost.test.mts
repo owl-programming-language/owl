@@ -25,7 +25,7 @@ test("Roost.toml & built owl CLI (init, check, cast, cast --check) and compiled 
 
   const verRes = spawnSync("node", [distCliPath, "--version"], { encoding: "utf8" });
   assert.equal(verRes.status, 0, verRes.stderr);
-  assert.equal(verRes.stdout.trim(), "0.1.0");
+  assert.equal(verRes.stdout.trim(), "0.2.0");
 
   const helpRes = spawnSync("node", [distCliPath, "--help"], { encoding: "utf8" });
   assert.equal(helpRes.status, 0, helpRes.stderr);
@@ -123,6 +123,22 @@ test("Roost.toml & built owl CLI (init, check, cast, cast --check) and compiled 
     });
     assert.equal(castRes.status, 0, castRes.stderr || castRes.stdout);
     assert.match(castRes.stdout, /Cast 5 pellet\(s\)/);
+
+    const castTsBigRes = spawnSync("node", [distCliPath, "cast", "--ts", "--go", "--go-bigint"], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    });
+    assert.equal(castTsBigRes.status, 0, castTsBigRes.stderr || castTsBigRes.stdout);
+    assert.equal(fs.existsSync(path.join(tmpDir, "guard_hoo.gen.mts")), true);
+    assert.match(fs.readFileSync(path.join(tmpDir, "guard_hoo.gen.go"), "utf8"), /"math\/big"/);
+    assert.match(fs.readFileSync(path.join(tmpDir, "worker_inline_hoo.gen.go"), "utf8"), /"math\/big"/);
+
+    // Restore fixed-mode Go pellets before checking Roost.toml-driven cast --check
+    const restoreGoRes = spawnSync("node", [distCliPath, "cast", "--go"], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    });
+    assert.equal(restoreGoRes.status, 0, restoreGoRes.stderr || restoreGoRes.stdout);
 
     assert.equal(fs.existsSync(path.join(tmpDir, "guard.d.hoo.ts")), true);
     assert.equal(fs.existsSync(path.join(tmpDir, "guard.pellet.json")), true);

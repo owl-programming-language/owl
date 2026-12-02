@@ -43,6 +43,8 @@ class LinearContext {
   readonly atoms: AtomInfo[] = [];
   private readonly keyToId = new Map<string, number>();
   readonly splits: PiecewiseSplit[] = [];
+  readonly extraConstraints: Constraint[] = [];
+  private readonly divModCache = new Map<string, { readonly divVar: number; readonly modVar: number }>();
   private readonly depth: number;
   private readonly names: ReadonlyArray<string>;
 
@@ -93,6 +95,65 @@ class LinearContext {
       { constraints: [diff], value: diff },
       { constraints: [underflow], value: linConst(0n) },
     ]);
+  }
+
+  getOrCreateDivMod(
+    leftVal: Value,
+    leftLin: LinExpr,
+    divisor: bigint,
+    isNat: boolean,
+  ): { readonly divVar: number; readonly modVar: number } {
+    const quotedLeft = quote(this.depth, leftVal);
+    const leftKey = JSON.stringify(quotedLeft, (_k, v) => (typeof v === "bigint" ? `${v}n` : v));
+    const cacheKey = `${isNat ? "nat" : "int"}:${leftKey}/${divisor}n`;
+    const cached = this.divModCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const absK = divisor < 0n ? -divisor : divisor;
+    const prettyLeft = prettyCore(quotedLeft, this.names);
+    const divId = this.atoms.length;
+    this.atoms.push({
+      id: divId,
+      key: `div:${cacheKey}`,
+      displayName: `(${prettyLeft} / ${divisor})`,
+      isNat,
+      isSubResult: true,
+    });
+    const modId = this.atoms.length;
+    this.atoms.push({
+      id: modId,
+      key: `mod:${cacheKey}`,
+      displayName: `(${prettyLeft} % ${divisor})`,
+      isNat: true,
+      isSubResult: true,
+    });
+
+    const divExpr = linScale(linVar(divId), divisor);
+    if (absK <= 8n) {
+      const branches: SplitBranch[] = [];
+      for (let m = 0n; m < absK; m++) {
+        const rhs = linAdd(divExpr, linConst(m));
+        branches.push({
+          constraints: [linSub(leftLin, rhs), linSub(rhs, leftLin)],
+          value: linConst(m),
+        });
+      }
+      this.splits.push({ resultVar: modId, branches });
+    } else {
+      const rhs = linAdd(divExpr, linVar(modId));
+      this.extraConstraints.push(
+        linSub(leftLin, rhs),
+        linSub(rhs, leftLin),
+        linVar(modId),
+        linSub(linConst(absK - 1n), linVar(modId)),
+      );
+    }
+
+    const pair = { divVar: divId, modVar: modId };
+    this.divModCache.set(cacheKey, pair);
+    return pair;
   }
 }
 
@@ -285,6 +346,23 @@ function toLinExpr(ctx: LinearContext, val: Value, expectNat: boolean): LinExpr 
         const r = toLinExpr(ctx, neu.right, natMode);
         if (l.coeffs.size === 0) return linScale(r, l.constant);
         if (r.coeffs.size === 0) return linScale(l, r.constant);
+      }
+      if (neu.op === "/" || neu.op === "%") {
+        const l = toLinExpr(ctx, neu.left, natMode);
+        const r = toLinExpr(ctx, neu.right, natMode);
+        if (r.coeffs.size === 0) {
+          if (r.constant === 0n) {
+            return neu.op === "/" ? linConst(0n) : l;
+          }
+          const pair = ctx.getOrCreateDivMod(neu.left, l, r.constant, natMode);
+          return linVar(neu.op === "/" ? pair.divVar : pair.modVar);
+        }
+        const id = ctx.getOrCreateAtom(val, expectNat || isNatTypedValue(val));
+        if (natMode) {
+          // Total Nat Euclidean division and modulo satisfy 0 <= (a / b) <= a and 0 <= (a % b) <= a.
+          ctx.extraConstraints.push(linSub(l, linVar(id)));
+        }
+        return linVar(id);
       }
     }
   }
@@ -724,7 +802,7 @@ export function proveLinear(
   }
 
   for (const ob of obligations) {
-    const allConstraints: Constraint[] = [...hypConstraints, ob.negated];
+    const allConstraints: Constraint[] = [...hypConstraints, ...ctx.extraConstraints, ob.negated];
     for (const atom of ctx.atoms) {
       if (atom.isNat) {
         allConstraints.push(linVar(atom.id));
