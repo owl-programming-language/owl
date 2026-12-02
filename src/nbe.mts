@@ -63,6 +63,7 @@ export interface GlobalEnumVariant {
     readonly ty: CoreTerm;
     readonly implicit?: boolean;
     readonly isProp?: boolean;
+    readonly recAppArity?: number;
   }>;
   readonly returnIndices?: ReadonlyArray<CoreTerm>;
 }
@@ -193,6 +194,19 @@ export type Value =
     }
   | { readonly tag: "VProof" }
   | { readonly tag: "VNeutral"; readonly ty: VType | null; readonly neu: Neutral };
+
+function lookupEnumGlobal(
+  globals: GlobalEnv,
+  enumName: string,
+  enumId?: string,
+): GlobalEnumDef | undefined {
+  if (enumId !== undefined) {
+    const byId = globals.get(enumId);
+    if (byId?.tag === "Enum") return byId;
+  }
+  const byName = globals.get(enumName);
+  return byName?.tag === "Enum" ? byName : undefined;
+}
 
 export function buildUnivSubst(
   univParams: ReadonlyArray<string> | undefined,
@@ -500,23 +514,6 @@ export function areDefinitelyDisjoint(left: Value, right: Value): boolean {
   if (left.tag === "VInt" && right.tag === "VInt") return left.value !== right.value;
   if (left.tag === "VBool" && right.tag === "VBool") return left.value !== right.value;
   if (left.tag === "VString" && right.tag === "VString") return left.value !== right.value;
-  if (left.tag === "VPrimType" && right.tag === "VPrimType") return left.kind !== right.kind;
-  if (
-    (left.tag === "VPrimType" && (right.tag === "VEnumType" || right.tag === "VRecordType" || right.tag === "VPi")) ||
-    (right.tag === "VPrimType" && (left.tag === "VEnumType" || left.tag === "VRecordType" || left.tag === "VPi"))
-  ) {
-    return true;
-  }
-  if (left.tag === "VEnumType" && right.tag === "VEnumType") {
-    if ((left.enumId ?? left.enumName) !== (right.enumId ?? right.enumName)) {
-      return true;
-    }
-    for (let i = 0; i < left.typeArgs.length && i < right.typeArgs.length; i++) {
-      if (areDefinitelyDisjoint(left.typeArgs[i]!, right.typeArgs[i]!)) {
-        return true;
-      }
-    }
-  }
   if (
     left.tag === "VEnumVal" &&
     right.tag === "VEnumVal" &&
@@ -943,7 +940,7 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
     case "Field":
       return projectField(evalCore(env, globals, term.target), term.field);
     case "EnumType": {
-      const gEnum = globals.get(term.enumName);
+      const gEnum = lookupEnumGlobal(globals, term.enumName, term.enumId);
       let isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
       if (gEnum?.tag === "Enum" && gEnum.sortLevelExpr) {
         const uSubst = buildUnivSubst(gEnum.univParams, term.univArgs);
@@ -963,7 +960,7 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
       };
     }
     case "EnumVal": {
-      const gEnum = globals.get(term.enumName);
+      const gEnum = lookupEnumGlobal(globals, term.enumName, term.enumId);
       let isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
       if (gEnum?.tag === "Enum" && gEnum.sortLevelExpr) {
         const uSubst = buildUnivSubst(gEnum.univParams, term.univArgs);

@@ -165,7 +165,10 @@ function renderSort(level: number, levelExpr?: LevelExpr): string {
     if (levelExpr.tag === "Lit") {
       return levelExpr.value === 0 ? "Prop" : levelExpr.value === 1 ? "Type" : `Type ${levelExpr.value - 1}`;
     }
-    return `Type (${renderLevelExpr(levelExpr)})`;
+    if (levelExpr.tag === "Add" && levelExpr.offset === 1) {
+      return `Type (${renderLevelExpr(levelExpr.inner)})`;
+    }
+    return `Sort (${renderLevelExpr(levelExpr)})`;
   }
   return level === 0 ? "Prop" : level === 1 ? "Type" : `Type ${level - 1}`;
 }
@@ -252,6 +255,13 @@ function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val")
       return leanIdent(expr.name);
 
     case "UnivInst": {
+      if (
+        ctx.currentInductive !== undefined &&
+        expr.target.tag === "Var" &&
+        leanIdent(expr.target.name) === ctx.currentInductive
+      ) {
+        return renderExpr(expr.target, ctx, mode);
+      }
       const inner = renderExpr(expr.target, ctx, mode);
       return `${inner}.{${expr.levels.map(renderLevelExpr).join(", ")}}`;
     }
@@ -549,10 +559,48 @@ function renderEnumDecl(decl: Extract<SurfaceDecl, { tag: "EnumDecl" }>, ctx: Le
   ctx.enumNames.add(decl.name);
   ctx.enumNames.add(name);
   const uSuffix = renderUnivParams(decl.univParams);
-  const paramsStr = decl.params.map((p) => renderParamBinder(p, ctx)).join(" ");
+
+  let paramDecls: ReadonlyArray<SurfaceParam>;
+  let indexDecls: ReadonlyArray<SurfaceParam>;
+  if (decl.indices !== undefined) {
+    paramDecls = decl.params;
+    indexDecls = decl.indices;
+  } else if (decl.variants.some((v) => v.returnType !== undefined)) {
+    let uniformPrefix = 0;
+    for (let pi = 0; pi < decl.params.length; pi++) {
+      const p = decl.params[pi]!;
+      const allVariantsUniform = decl.variants.every((v) => {
+        if (!v.returnType) return false;
+        const sp = unwrapAppChain(v.returnType);
+        const peeledHead = sp.head.tag === "UnivInst" ? sp.head.target : sp.head;
+        if (peeledHead.tag !== "Var" || peeledHead.name !== decl.name || sp.args.length !== decl.params.length) {
+          return false;
+        }
+        const argAtI = sp.args[pi]!;
+        if (argAtI.tag !== "Var" || argAtI.name !== p.name) {
+          return false;
+        }
+        const shadowedInVariant =
+          (v.implicitParams ?? []).some((f) => f.name === p.name) ||
+          v.fields.some((f) => f.name === p.name);
+        return !shadowedInVariant;
+      });
+      if (!allVariantsUniform) {
+        break;
+      }
+      uniformPrefix += 1;
+    }
+    paramDecls = decl.params.slice(0, uniformPrefix);
+    indexDecls = decl.params.slice(uniformPrefix);
+  } else {
+    paramDecls = decl.params;
+    indexDecls = [];
+  }
+
+  const paramsStr = paramDecls.map((p) => renderParamBinder(p, ctx)).join(" ");
   const idxArrow =
-    decl.indices && decl.indices.length > 0
-      ? decl.indices.map((idx) => `(${leanIdent(idx.name)} : ${renderExpr(idx.ty, ctx, "type")}) -> `).join("")
+    indexDecls.length > 0
+      ? indexDecls.map((idx) => `(${leanIdent(idx.name)} : ${renderExpr(idx.ty, ctx, "type")}) -> `).join("")
       : "";
   const sortStr = decl.targetSort ? renderExpr(decl.targetSort, ctx, "type") : "Type";
   const header = `inductive ${name}${uSuffix}${paramsStr ? ` ${paramsStr}` : ""} : ${idxArrow}${sortStr} where`;

@@ -173,19 +173,19 @@ function extractBoolBranches(
     const combine = (
       xs: ReadonlyArray<ReadonlyArray<Constraint>>,
       ys: ReadonlyArray<ReadonlyArray<Constraint>>,
-    ): ReadonlyArray<ReadonlyArray<Constraint>> => {
+    ): ReadonlyArray<ReadonlyArray<Constraint>> | null => {
       const out: Constraint[][] = [];
       for (const x of xs) {
         for (const y of ys) {
           out.push([...x, ...y]);
-          if (out.length > 8) return out;
+          if (out.length > 8) return null;
         }
       }
       return out;
     };
     const pos = op === "&&" ? combine(a.pos, b.pos) : [...a.pos, ...b.pos];
     const neg = op === "&&" ? [...a.neg, ...b.neg] : combine(a.neg, b.neg);
-    if (pos.length > 8 || neg.length > 8) return null;
+    if (pos === null || neg === null || pos.length > 8 || neg.length > 8) return null;
     return { pos, neg };
   }
 

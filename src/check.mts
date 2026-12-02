@@ -127,6 +127,7 @@ export interface LocalBinding {
   readonly bindingKind?: BindingKind;
   readonly rootParamIndex?: number;
   readonly subtermOfParam?: number;
+  readonly subtermAppArity?: number;
 }
 
 export interface MutualCallRecord {
@@ -200,6 +201,7 @@ function pushLocal(
   provenance?: {
     readonly rootParamIndex?: number;
     readonly subtermOfParam?: number;
+    readonly subtermAppArity?: number;
     readonly kind?: BindingKind;
   },
 ): CheckCtx {
@@ -223,6 +225,7 @@ function pushLocal(
         ...(provenance?.kind !== undefined ? { bindingKind: provenance.kind } : {}),
         ...(provenance?.rootParamIndex !== undefined ? { rootParamIndex: provenance.rootParamIndex } : {}),
         ...(provenance?.subtermOfParam !== undefined ? { subtermOfParam: provenance.subtermOfParam } : {}),
+        ...(provenance?.subtermAppArity !== undefined ? { subtermAppArity: provenance.subtermAppArity } : {}),
       },
     ],
     env: [...ctx.env, fresh],
@@ -280,7 +283,7 @@ function isZeroLevel(expr: LevelExpr): boolean {
 }
 
 function localNames(ctx: CheckCtx): string[] {
-  return ctx.locals.map((l) => l.name);
+  return ctx.locals.filter((l) => l.level >= 0).map((l) => l.name);
 }
 
 function recordHover(
@@ -1364,6 +1367,14 @@ function refineCtxAtLevel(ctx: CheckCtx, level: number, refinedVal: Value): Chec
   }
   const newEnv = [...ctx.env];
   newEnv[level] = refinedVal;
+  for (let m = 0; m < ctx.env.length; m++) {
+    if (m === level) continue;
+    const oldVal = ctx.env[m]!;
+    if (!(oldVal.tag === "VNeutral" && oldVal.neu.tag === "NVar" && oldVal.neu.level === m)) {
+      const q = quote(ctx.env.length, oldVal);
+      newEnv[m] = evalCore(newEnv, ctx.globals, q);
+    }
+  }
 
   const newLocals: LocalBinding[] = [];
   for (const b of ctx.locals) {
@@ -1586,7 +1597,7 @@ function isParamStrictlyPositiveInEnum(
   paramIdx: number,
   visited: ReadonlySet<string>,
 ): boolean {
-  if (paramIdx < 0 || paramIdx >= enumDef.params.length) {
+  if (enumDef.indices.length > 0 || paramIdx < 0 || paramIdx >= enumDef.params.length) {
     return false;
   }
   const paramEnv: Value[] = [];
@@ -1616,6 +1627,7 @@ function checkStrictlyPositive(
   targetNames: ReadonlySet<string>,
   selfName: string,
   paramCount: number,
+  targetSortExpr: LevelExpr,
   term: CoreTerm,
   binderDepth: number,
   source: string,
@@ -1637,8 +1649,15 @@ function checkStrictlyPositive(
             span,
           );
         }
-        const uniformChecks = term.enumName === selfName ? paramCount : Math.min(paramCount, tParamCount);
-        for (let i = 0; i < uniformChecks; i++) {
+        if (tParamCount !== paramCount) {
+          throw new OwlError(
+            "Type",
+            `Mutually recursive inductive '${term.enumName}' expects ${tParamCount} uniform parameter(s), mismatched with '${selfName}' (${paramCount})`,
+            source,
+            span,
+          );
+        }
+        for (let i = 0; i < tParamCount; i++) {
           const arg = args[i]!;
           const expectedIndex = binderDepth + (paramCount - 1 - i);
           if (arg.tag !== "Var" || arg.index !== expectedIndex) {
@@ -1663,7 +1682,7 @@ function checkStrictlyPositive(
         return;
       }
 
-      // Nested inductive occurrence: verify container parameter is strictly positive, then recurse!
+      // Nested inductive occurrence: verify container universe matches and parameter is strictly positive, then recurse!
       const args = term.typeArgs ?? [];
       const otherDef = resolveEnumDef(ctx, term.enumName, term.enumId);
       for (let k = 0; k < args.length; k++) {
@@ -1683,7 +1702,18 @@ function checkStrictlyPositive(
             span,
           );
         }
-        checkStrictlyPositive(ctx, targetNames, selfName, paramCount, arg, binderDepth, source, span);
+        const otherBase = otherDef.sortLevelExpr ?? { tag: "Lit" as const, value: otherDef.sortLevel };
+        const otherUSubst = buildUnivSubst(otherDef.univParams, term.univArgs);
+        const containerSort = otherUSubst ? substLevel(otherBase, otherUSubst) : normalizeLevel(otherBase);
+        if (!levelEq(containerSort, targetSortExpr)) {
+          throw new OwlError(
+            "Type",
+            `Nested inductive container '${term.enumName}' must live in the same universe as '${selfName}'`,
+            source,
+            span,
+          );
+        }
+        checkStrictlyPositive(ctx, targetNames, selfName, paramCount, targetSortExpr, arg, binderDepth, source, span);
       }
       return;
     case "Global":
@@ -1705,11 +1735,11 @@ function checkStrictlyPositive(
           span,
         );
       }
-      checkStrictlyPositive(ctx, targetNames, selfName, paramCount, term.codomain, binderDepth + 1, source, span);
+      checkStrictlyPositive(ctx, targetNames, selfName, paramCount, targetSortExpr, term.codomain, binderDepth + 1, source, span);
       return;
     case "RecordType":
       for (let i = 0; i < term.fields.length; i++) {
-        checkStrictlyPositive(ctx, targetNames, selfName, paramCount, term.fields[i]!.ty, binderDepth + i, source, span);
+        checkStrictlyPositive(ctx, targetNames, selfName, paramCount, targetSortExpr, term.fields[i]!.ty, binderDepth + i, source, span);
       }
       return;
     default:
@@ -2073,10 +2103,11 @@ function verifyRecursiveCallArgs(
     const pairs: Array<{ readonly callerParam: number; readonly calleeParam: number }> = [];
     for (let k = 0; k < explicitArgs.length; k++) {
       const calleeParam = explicitStartIdx + k;
-      const headExpr = unwrapAppSpine(explicitArgs[k]!).head;
+      const sp = unwrapAppSpine(explicitArgs[k]!);
+      const headExpr = sp.head;
       if (headExpr.tag === "Var") {
         const b = findLocalBinding(ctx, headExpr.name);
-        if (b?.subtermOfParam !== undefined) {
+        if (b?.subtermOfParam !== undefined && sp.args.length === (b.subtermAppArity ?? 0)) {
           pairs.push({ callerParam: b.subtermOfParam, calleeParam });
         }
       }
@@ -2102,10 +2133,11 @@ function verifyRecursiveCallArgs(
   for (let k = 0; k < explicitArgs.length; k++) {
     const paramIdx = explicitStartIdx + k;
     const argExpr = explicitArgs[k]!;
-    const headExpr = unwrapAppSpine(argExpr).head;
+    const sp = unwrapAppSpine(argExpr);
+    const headExpr = sp.head;
     if (headExpr.tag === "Var") {
       const b = findLocalBinding(ctx, headExpr.name);
-      if (b?.subtermOfParam === paramIdx) {
+      if (b?.subtermOfParam === paramIdx && sp.args.length === (b.subtermAppArity ?? 0)) {
         decreasingIndices.push(paramIdx);
       }
     }
@@ -3061,33 +3093,106 @@ function tryElaborateSpine(
   return { term, ty: curTy };
 }
 
+function mentionsExactNeutral(neu: Neutral, targetLevel: number): boolean {
+  switch (neu.tag) {
+    case "NVar":
+      return neu.level === targetLevel;
+    case "NGlobal":
+      return false;
+    case "NApp":
+      return mentionsExactNeutral(neu.fn, targetLevel) || mentionsExactLevel(neu.arg, targetLevel);
+    case "NField":
+      return mentionsExactNeutral(neu.target, targetLevel);
+    case "NUnary":
+      return mentionsExactNeutral(neu.expr, targetLevel);
+    case "NBin":
+      return mentionsExactLevel(neu.left, targetLevel) || mentionsExactLevel(neu.right, targetLevel);
+    case "NIf":
+      return mentionsExactNeutral(neu.cond, targetLevel) || neu.env.length > targetLevel;
+    case "NMatch":
+      return (
+        mentionsExactNeutral(neu.scrutinee, targetLevel) ||
+        neu.typeArgs.some((a) => mentionsExactLevel(a, targetLevel)) ||
+        neu.cases.some((c) => c.env.length > targetLevel)
+      );
+  }
+}
+
+function mentionsExactLevel(val: Value, targetLevel: number): boolean {
+  switch (val.tag) {
+    case "VSort":
+    case "VPrimType":
+    case "VNat":
+    case "VInt":
+    case "VBool":
+    case "VString":
+    case "VUnit":
+    case "VProof":
+      return false;
+    case "VNeutral":
+      return mentionsExactNeutral(val.neu, targetLevel);
+    case "VRecFn":
+      return val.args.some((a) => mentionsExactLevel(a, targetLevel));
+    case "VPi":
+      return mentionsExactLevel(val.domain, targetLevel) || val.codomain.env.length > targetLevel;
+    case "VLam":
+      return mentionsExactLevel(val.domain, targetLevel) || val.body.env.length > targetLevel;
+    case "VRecordType":
+      return val.env.length > targetLevel;
+    case "VRecord":
+      for (const v of val.fields.values()) {
+        if (mentionsExactLevel(v, targetLevel)) return true;
+      }
+      return false;
+    case "VEnumType":
+      return val.typeArgs.some((a) => mentionsExactLevel(a, targetLevel));
+    case "VEnumVal":
+      return val.fields.some((f) => mentionsExactLevel(f.val, targetLevel));
+    case "VEqType":
+      return (
+        mentionsExactLevel(val.ty, targetLevel) ||
+        mentionsExactLevel(val.left, targetLevel) ||
+        mentionsExactLevel(val.right, targetLevel)
+      );
+  }
+}
+
 function refineOneIndexPair(
   ctx: CheckCtx,
   sIdx: Value,
   cIdx: Value,
   scrutDepth: number,
 ): CheckCtx {
-  if (sIdx.tag === "VNeutral" && sIdx.neu.tag === "NVar" && sIdx.neu.level < scrutDepth) {
+  if (
+    sIdx.tag === "VNeutral" &&
+    sIdx.neu.tag === "NVar" &&
+    cIdx.tag === "VNeutral" &&
+    cIdx.neu.tag === "NVar" &&
+    sIdx.neu.level === cIdx.neu.level
+  ) {
+    return ctx;
+  }
+  if (
+    sIdx.tag === "VNeutral" &&
+    sIdx.neu.tag === "NVar" &&
+    sIdx.neu.level < scrutDepth &&
+    !mentionsExactLevel(cIdx, sIdx.neu.level)
+  ) {
     return refineCtxAtLevel(ctx, sIdx.neu.level, cIdx);
   }
-  if (cIdx.tag === "VNeutral" && cIdx.neu.tag === "NVar" && cIdx.neu.level >= scrutDepth && cIdx.neu.level < ctx.env.length) {
+  if (
+    cIdx.tag === "VNeutral" &&
+    cIdx.neu.tag === "NVar" &&
+    cIdx.neu.level >= scrutDepth &&
+    cIdx.neu.level < ctx.env.length &&
+    !mentionsExactLevel(sIdx, cIdx.neu.level)
+  ) {
     return refineCtxAtLevel(ctx, cIdx.neu.level, sIdx);
   }
   const sPred = extractNatPred(sIdx);
   const cPred = extractNatPred(cIdx);
   if (sPred !== null && cPred !== null) {
     return refineOneIndexPair(ctx, sPred, cPred, scrutDepth);
-  }
-  if (
-    sIdx.tag === "VEnumType" &&
-    cIdx.tag === "VEnumType" &&
-    (sIdx.enumId ?? sIdx.enumName) === (cIdx.enumId ?? cIdx.enumName)
-  ) {
-    let cur = ctx;
-    for (let i = 0; i < sIdx.typeArgs.length && i < cIdx.typeArgs.length; i++) {
-      cur = refineOneIndexPair(cur, sIdx.typeArgs[i]!, cIdx.typeArgs[i]!, scrutDepth);
-    }
-    return cur;
   }
   if (
     sIdx.tag === "VEnumVal" &&
@@ -3229,7 +3334,12 @@ function checkMatch(
           { tag: "VPrimType", kind: "Nat" },
           false,
           kSpan,
-          { kind: "pattern", ...(inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : {}) },
+          {
+            kind: "pattern",
+            ...(inheritedSubtermParam !== undefined
+              ? { subtermOfParam: inheritedSubtermParam, subtermAppArity: 0 }
+              : {}),
+          },
         );
         const kVar = branchCtx.env[branchCtx.env.length - 1]!;
         branchNatVal = evalBin("+", "Nat", kVar, { tag: "VNat", value: 1n });
@@ -3482,7 +3592,12 @@ function checkMatch(
         fTy,
         Boolean(fDef.isProp) || isPropType(branchCtx, fTy),
         bSpan,
-        { kind: "pattern", ...(inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : {}) },
+        {
+          kind: "pattern",
+          ...(inheritedSubtermParam !== undefined && fDef.recAppArity !== undefined
+            ? { subtermOfParam: inheritedSubtermParam, subtermAppArity: fDef.recAppArity }
+            : {}),
+        },
       );
       rawFieldVars.push(branchCtx.env[branchCtx.env.length - 1]!);
     }
@@ -4987,6 +5102,7 @@ function finalizeEnumDeclVariants(
       readonly ty: CoreTerm;
       readonly implicit?: boolean;
       readonly isProp?: boolean;
+      readonly recAppArity?: number;
     }> = [];
     const seenFields = new Set<string>();
     for (const f of rawVariantFields) {
@@ -5014,17 +5130,31 @@ function finalizeEnumDeclVariants(
         targetNames,
         decl.name,
         enumParams.length,
+        targetSortExpr,
         fTyNormalized,
         fields.length,
         source,
         f.span ?? v.span,
       );
+      let curCore = fTyNormalized;
+      let piCount = 0;
+      while (curCore.tag === "Pi") {
+        piCount += 1;
+        curCore = curCore.codomain;
+      }
+      const recAppArity =
+        piCount === 0
+          ? 0
+          : curCore.tag === "EnumType" && targetNames.has(curCore.enumName)
+            ? piCount
+            : undefined;
       const fIsProp = isZeroLevel(fTy.sortExpr);
       fields.push({
         name: f.name,
         ty: fTy.term,
         ...(f.implicit ? { implicit: true } : {}),
         ...(fIsProp ? { isProp: true } : {}),
+        ...(recAppArity !== undefined ? { recAppArity } : {}),
       });
       variantCtx = pushLocal(variantCtx, f.name, fTy.value, fIsProp, f.span);
     }
@@ -5181,6 +5311,9 @@ export function checkProgram(
       if (eVal.enumId && !ctx.enumDefs.has(eVal.enumId)) {
         ctx.enumDefs.set(eVal.enumId, eVal);
       }
+      if (eVal.enumId && !ctx.globals.has(eVal.enumId)) {
+        ctx.globals.set(eVal.enumId, eVal);
+      }
       if (!ctx.enumDefs.has(eName)) {
         ctx.enumDefs.set(eName, eVal);
       }
@@ -5263,6 +5396,9 @@ export function checkProgram(
           for (const [eName, eVal] of mod.checked.enumDefs) {
             if (eVal.enumId && !ctx.enumDefs.has(eVal.enumId)) {
               ctx.enumDefs.set(eVal.enumId, eVal);
+            }
+            if (eVal.enumId && !ctx.globals.has(eVal.enumId)) {
+              ctx.globals.set(eVal.enumId, eVal);
             }
             if (!ctx.enumDefs.has(eName)) {
               ctx.enumDefs.set(eName, eVal);
@@ -5351,6 +5487,7 @@ export function checkProgram(
           ctx.globals.set(decl.name, header.prelimEnumDef);
           ctx.enumDefs.set(decl.name, header.prelimEnumDef);
           if (header.prelimEnumDef.enumId) {
+            ctx.globals.set(header.prelimEnumDef.enumId, header.prelimEnumDef);
             ctx.enumDefs.set(header.prelimEnumDef.enumId, header.prelimEnumDef);
           }
           let enumDef: GlobalEnumDef;
@@ -5360,6 +5497,7 @@ export function checkProgram(
             ctx.globals.delete(decl.name);
             ctx.enumDefs.delete(decl.name);
             if (header.prelimEnumDef.enumId) {
+              ctx.globals.delete(header.prelimEnumDef.enumId);
               ctx.enumDefs.delete(header.prelimEnumDef.enumId);
             }
             throw enumErr;
@@ -5367,6 +5505,7 @@ export function checkProgram(
           ctx.globals.set(decl.name, enumDef);
           ctx.enumDefs.set(decl.name, enumDef);
           if (enumDef.enumId) {
+            ctx.globals.set(enumDef.enumId, enumDef);
             ctx.enumDefs.set(enumDef.enumId, enumDef);
           }
           declOrder.push(decl.name);
@@ -5543,22 +5682,75 @@ export function checkProgram(
           if (allEnums) {
             const headers: PreparedEnumHeader[] = [];
             const targetNames = new Set<string>();
-            for (const ed of decl.decls) {
-              registerDeclName(ed.name, ed.nameSpan ?? ed.span);
-              if (targetNames.has(ed.name)) {
-                throw new OwlError("Type", `Duplicate declaration '${ed.name}' in mutual block`, source, ed.nameSpan ?? ed.span);
-              }
-              targetNames.add(ed.name);
-              const h = prepareEnumHeader(ctx, ed, source);
-              headers.push(h);
-              ctx.globals.set(ed.name, h.prelimEnumDef);
-              ctx.enumDefs.set(ed.name, h.prelimEnumDef);
-              if (h.prelimEnumDef.enumId) {
-                ctx.enumDefs.set(h.prelimEnumDef.enumId, h.prelimEnumDef);
-              }
-            }
             const finalized: GlobalEnumDef[] = [];
             try {
+              for (const ed of decl.decls) {
+                registerDeclName(ed.name, ed.nameSpan ?? ed.span);
+                if (targetNames.has(ed.name)) {
+                  throw new OwlError("Type", `Duplicate declaration '${ed.name}' in mutual block`, source, ed.nameSpan ?? ed.span);
+                }
+                targetNames.add(ed.name);
+                const h = prepareEnumHeader(ctx, ed, source);
+                headers.push(h);
+                ctx.globals.set(ed.name, h.prelimEnumDef);
+                ctx.enumDefs.set(ed.name, h.prelimEnumDef);
+                if (h.prelimEnumDef.enumId) {
+                  ctx.globals.set(h.prelimEnumDef.enumId, h.prelimEnumDef);
+                  ctx.enumDefs.set(h.prelimEnumDef.enumId, h.prelimEnumDef);
+                }
+              }
+
+              const baseH = headers[0]!;
+              const baseUniv = baseH.decl.univParams ?? [];
+              for (let hi = 1; hi < headers.length; hi++) {
+                const curH = headers[hi]!;
+                const curUniv = curH.decl.univParams ?? [];
+                if (
+                  curUniv.length !== baseUniv.length ||
+                  curUniv.some((u, idx) => u !== baseUniv[idx])
+                ) {
+                  throw new OwlError(
+                    "Type",
+                    `All inductive types in a 'mutual' block must declare the same universe parameters`,
+                    source,
+                    curH.decl.nameSpan ?? curH.decl.span,
+                  );
+                }
+                if (!levelEq(baseH.targetSortExpr, curH.targetSortExpr)) {
+                  throw new OwlError(
+                    "Type",
+                    `All inductive types in a 'mutual' block must live in the same universe`,
+                    source,
+                    curH.decl.targetSort?.span ?? curH.decl.nameSpan ?? curH.decl.span,
+                  );
+                }
+                if (curH.enumParams.length !== baseH.enumParams.length) {
+                  throw new OwlError(
+                    "Type",
+                    `Mutually recursive inductive '${curH.decl.name}' has ${curH.enumParams.length} uniform parameter(s), mismatched with '${baseH.decl.name}' (${baseH.enumParams.length})`,
+                    source,
+                    curH.decl.nameSpan ?? curH.decl.span,
+                  );
+                }
+                const env0: Value[] = [];
+                const envI: Value[] = [];
+                for (let k = 0; k < baseH.enumParams.length; k++) {
+                  const p0 = evalCore(env0, ctx.globals, baseH.enumParams[k]!.ty);
+                  const pi = evalCore(envI, ctx.globals, curH.enumParams[k]!.ty);
+                  if (!conv(k, p0, pi)) {
+                    throw new OwlError(
+                      "Type",
+                      `Mutually recursive inductive '${curH.decl.name}' parameter #${k + 1} type mismatches '${baseH.decl.name}'`,
+                      source,
+                      curH.decl.nameSpan ?? curH.decl.span,
+                    );
+                  }
+                  const fresh = makeNeutralVar(k, baseH.enumParams[k]!.name, p0);
+                  env0.push(fresh);
+                  envI.push(fresh);
+                }
+              }
+
               for (const h of headers) {
                 finalized.push(finalizeEnumDeclVariants(ctx, h, targetNames, source, collector));
               }
@@ -5569,6 +5761,7 @@ export function checkProgram(
               }
               for (const h of headers) {
                 if (h.prelimEnumDef.enumId) {
+                  ctx.globals.delete(h.prelimEnumDef.enumId);
                   ctx.enumDefs.delete(h.prelimEnumDef.enumId);
                 }
               }
@@ -5580,6 +5773,7 @@ export function checkProgram(
               ctx.globals.set(def.name, def);
               ctx.enumDefs.set(def.name, def);
               if (def.enumId) {
+                ctx.globals.set(def.enumId, def);
                 ctx.enumDefs.set(def.enumId, def);
               }
               declOrder.push(def.name);
