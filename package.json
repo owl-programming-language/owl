@@ -68,6 +68,7 @@
     "demo:modular": "node --import ./src/register.mts examples/modular_escrow.mts",
     "demo:std": "node --import ./src/register.mts examples/cic_and_std.mts",
     "demo:cic": "node examples/full_cic.mts",
+    "demo:nng": "node --import ./src/register.mts examples/natural_number_game.mts",
     "ext:build": "node scripts/build_vscode.mts",
     "ext:package": "pnpm run ext:build && (cd editors/vscode && ../../node_modules/.bin/vsce package --no-dependencies --allow-missing-repository -o owl-lang.vsix)",
     "ext:install": "pnpm run ext:package && \"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code\" --install-extension editors/vscode/owl-lang.vsix --force",

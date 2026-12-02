@@ -175,11 +175,65 @@ function renderSort(level: number, levelExpr?: LevelExpr): string {
 
 interface LeanEmitCtx {
   readonly enumNames: Set<string>;
-  readonly enumCtors: ReadonlySet<string>;
+  readonly enumCtors: Set<string>;
+  readonly variantFieldTypes: Map<string, ReadonlyArray<string>>;
+  readonly localTypes: ReadonlyMap<string, string>;
   readonly defNames: string[];
   readonly boolFnNames: Set<string>;
   readonly recordTypeNames: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly currentInductive?: string;
+}
+
+function extractHeadTypeName(ty: SurfaceExpr): string {
+  switch (ty.tag) {
+    case "PrimType":
+      return ty.kind;
+    case "Var":
+      return ty.name;
+    case "App":
+      return extractHeadTypeName(unwrapAppChain(ty).head);
+    case "UnivInst":
+      return extractHeadTypeName(ty.target);
+    default:
+      return "";
+  }
+}
+
+function isBuiltinNatMatchCase(
+  scrutinee: SurfaceExpr,
+  c: SurfaceMatchCase,
+  ctx: LeanEmitCtx,
+): boolean {
+  if (c.variant !== "Zero" && c.variant !== "Succ") return false;
+  if (c.enumQualifier !== undefined) return c.enumQualifier === "Nat";
+  if (scrutinee.tag === "Var") {
+    const known = ctx.localTypes.get(scrutinee.name);
+    if (known) return known === "Nat";
+  }
+  return !ctx.enumCtors.has(c.variant);
+}
+
+function extendCtxForMatchCase(
+  scrutinee: SurfaceExpr,
+  c: SurfaceMatchCase,
+  ctx: LeanEmitCtx,
+): LeanEmitCtx {
+  const nextTypes = new Map(ctx.localTypes);
+  if (isBuiltinNatMatchCase(scrutinee, c, ctx)) {
+    if (c.variant === "Succ" && c.bindings[0]) {
+      nextTypes.set(c.bindings[0], "Nat");
+    }
+  } else {
+    const fieldTypes = ctx.variantFieldTypes.get(c.variant);
+    if (fieldTypes) {
+      for (let i = 0; i < c.bindings.length; i++) {
+        const b = c.bindings[i]!;
+        const ft = fieldTypes[i];
+        if (ft) nextTypes.set(b, ft);
+      }
+    }
+  }
+  return { ...ctx, localTypes: nextTypes };
 }
 
 function renderParamBinder(p: SurfaceParam, ctx: LeanEmitCtx): string {
@@ -280,7 +334,16 @@ function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val")
 
     case "Let": {
       const tyPart = expr.ty ? ` : ${renderExpr(expr.ty, ctx, "type")}` : "";
-      return `(let ${leanIdent(expr.name)}${tyPart} := ${renderExpr(expr.val, ctx, "val")}; ${renderExpr(expr.body, ctx, mode)})`;
+      let bodyCtx = ctx;
+      if (expr.ty) {
+        const headTy = extractHeadTypeName(expr.ty);
+        if (headTy) {
+          const nextTypes = new Map(ctx.localTypes);
+          nextTypes.set(expr.name, headTy);
+          bodyCtx = { ...ctx, localTypes: nextTypes };
+        }
+      }
+      return `(let ${leanIdent(expr.name)}${tyPart} := ${renderExpr(expr.val, ctx, "val")}; ${renderExpr(expr.body, bodyCtx, mode)})`;
     }
 
     case "If": {
@@ -399,20 +462,33 @@ function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val")
       return `Eq.trans (${renderExpr(expr.left, ctx, "val")}) (${renderExpr(expr.right, ctx, "val")})`;
     case "Absurd":
       return `(nomatch ${renderExpr(expr.proof, ctx, "val")})`;
-    case "Rewrite":
-      return `(by rw [${renderExpr(expr.eqProof, ctx, "val")}]; exact ${renderExpr(expr.body, ctx, "val")})`;
-    case "Injection":
-      return `(by injections)`;
+    case "Rewrite": {
+      const eqStr = renderExpr(expr.eqProof, ctx, "val");
+      const bodyStr = renderExpr(expr.body, ctx, "val");
+      return `(by (first | rw [${eqStr}] | erw [${eqStr}]); all_goals exact ${bodyStr})`;
+    }
+    case "Injection": {
+      const prfStr = renderExpr(expr.proof, ctx, "val");
+      const dsimpPart =
+        ctx.defNames.length > 0 ? `(try dsimp only [${ctx.defNames.join(", ")}] at _h); ` : "";
+      return `(by have _h := ${prfStr}; ${dsimpPart}first | injection _h | (cases _h; rfl) | omega)`;
+    }
   }
 }
 
-function renderMatchCasePattern(c: SurfaceMatchCase): string {
-  if (c.variant === "Zero") {
-    return "0";
-  }
-  if (c.variant === "Succ") {
-    const k = leanIdent(c.bindings[0] ?? "k");
-    return `${k} + 1`;
+function renderMatchCasePattern(
+  scrutinee: SurfaceExpr,
+  c: SurfaceMatchCase,
+  ctx: LeanEmitCtx,
+): string {
+  if (isBuiltinNatMatchCase(scrutinee, c, ctx)) {
+    if (c.variant === "Zero") {
+      return "0";
+    }
+    if (c.variant === "Succ") {
+      const k = leanIdent(c.bindings[0] ?? "k");
+      return `${k} + 1`;
+    }
   }
   const qual = c.enumQualifier ? `${leanIdent(c.enumQualifier)}.` : ".";
   const patName = `${qual}${leanIdent(c.variant)}`;
@@ -433,7 +509,8 @@ function renderMatchExpr(
   }
   const lines = [`match ${scrutStr} with`];
   for (const c of expr.cases) {
-    lines.push(`| ${renderMatchCasePattern(c)} => ${renderExpr(c.body, ctx, mode)}`);
+    const caseCtx = extendCtxForMatchCase(expr.scrutinee, c, ctx);
+    lines.push(`| ${renderMatchCasePattern(expr.scrutinee, c, ctx)} => ${renderExpr(c.body, caseCtx, mode)}`);
   }
   return `(${lines.join("\n")})`;
 }
@@ -468,17 +545,29 @@ function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = " 
       return [`${indent}nomatch (${renderExpr(proof.proof, ctx, "val")})`];
     case "Let": {
       const tyPart = proof.ty ? ` : ${renderExpr(proof.ty, ctx, "type")}` : "";
+      let bodyCtx = ctx;
+      if (proof.ty) {
+        const headTy = extractHeadTypeName(proof.ty);
+        if (headTy) {
+          const nextTypes = new Map(ctx.localTypes);
+          nextTypes.set(proof.name, headTy);
+          bodyCtx = { ...ctx, localTypes: nextTypes };
+        }
+      }
       return [
         `${indent}let ${leanIdent(proof.name)}${tyPart} := ${renderExpr(proof.val, ctx, "val")}`,
-        ...renderTacticProofBody(proof.body, ctx, indent),
+        ...renderTacticProofBody(proof.body, bodyCtx, indent),
       ];
     }
     case "Rewrite": {
-      const lines: string[] = [];
-      if (ctx.defNames.length > 0) {
-        lines.push(`${indent}try simp only [${ctx.defNames.join(", ")}] at *`);
-      }
-      lines.push(`${indent}rw [${renderExpr(proof.eqProof, ctx, "val")}]`);
+      const eqStr = renderExpr(proof.eqProof, ctx, "val");
+      const simpFallback =
+        ctx.defNames.length > 0
+          ? ` | ((try simp only [${ctx.defNames.join(", ")}] at *); first | rw [${eqStr}] | erw [${eqStr}])`
+          : "";
+      const lines: string[] = [
+        `${indent}first | rw [${eqStr}] | erw [${eqStr}]${simpFallback}`,
+      ];
       const bodyLines = renderTacticProofBody(proof.body, ctx, `${indent}  `);
       lines.push(`${indent}all_goals (`);
       lines.push(...bodyLines);
@@ -493,17 +582,20 @@ function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = " 
       const lines = [`${indent}cases ${scrut} with`];
       for (const c of proof.cases) {
         let patHead: string;
-        if (c.variant === "Zero") {
-          patHead = "zero";
-        } else if (c.variant === "Succ") {
-          const k = leanIdent(c.bindings[0] ?? "k");
-          patHead = `succ ${k}`;
+        if (isBuiltinNatMatchCase(proof.scrutinee, c, ctx)) {
+          if (c.variant === "Zero") {
+            patHead = "zero";
+          } else {
+            const k = leanIdent(c.bindings[0] ?? "k");
+            patHead = `succ ${k}`;
+          }
         } else {
           const bindingsStr = c.bindings.map(leanIdent).join(" ");
           patHead = bindingsStr ? `${leanIdent(c.variant)} ${bindingsStr}` : leanIdent(c.variant);
         }
+        const caseCtx = extendCtxForMatchCase(proof.scrutinee, c, ctx);
         lines.push(`${indent}| ${patHead} =>`);
-        lines.push(...renderTacticProofBody(c.body, ctx, `${indent}  `));
+        lines.push(...renderTacticProofBody(c.body, caseCtx, `${indent}  `));
       }
       return lines;
     }
@@ -607,6 +699,11 @@ function renderEnumDecl(decl: Extract<SurfaceDecl, { tag: "EnumDecl" }>, ctx: Le
   const lines = [header];
   const enumCtx: LeanEmitCtx = { ...ctx, currentInductive: name };
   for (const v of decl.variants) {
+    ctx.enumCtors.add(v.name);
+    ctx.variantFieldTypes.set(
+      v.name,
+      v.fields.map((f) => extractHeadTypeName(f.ty)),
+    );
     const implicitStr = (v.implicitParams ?? []).map((p) => renderParamBinder(p, enumCtx)).join(" ");
     const explicitStr = v.fields.map((f) => renderParamBinder({ ...f, implicit: false }, enumCtx)).join(" ");
     const allFields = [implicitStr, explicitStr].filter(Boolean).join(" ");
@@ -623,16 +720,20 @@ function renderFnDecl(decl: Extract<SurfaceDecl, { tag: "FnDecl" }>, ctx: LeanEm
     ctx.boolFnNames.add(name);
   }
   const uSuffix = renderUnivParams(decl.univParams);
+  const fnLocalTypes = new Map(ctx.localTypes);
   const paramsStr = decl.params
     .map((p) => {
+      const headTy = extractHeadTypeName(p.ty);
+      if (headTy) fnLocalTypes.set(p.name, headTy);
       const pMode: ExprMode = isBoolPropExpr(p.ty, ctx) ? "prop" : "type";
       const pName = leanIdent(p.name);
       const pTy = renderExpr(p.ty, ctx, pMode);
       return p.implicit ? `{${pName} : ${pTy}}` : `(${pName} : ${pTy})`;
     })
     .join(" ");
+  const bodyCtx: LeanEmitCtx = { ...ctx, localTypes: fnLocalTypes };
   const retStr = renderExpr(decl.retType, ctx, "type");
-  const bodyStr = renderExpr(decl.body, ctx, "val");
+  const bodyStr = renderExpr(decl.body, bodyCtx, "val");
   ctx.defNames.push(name);
   return `def ${name}${uSuffix}${paramsStr ? ` ${paramsStr}` : ""} : ${retStr} :=\n  ${bodyStr.replace(/\n/g, "\n  ")}`;
 }
@@ -640,16 +741,20 @@ function renderFnDecl(decl: Extract<SurfaceDecl, { tag: "FnDecl" }>, ctx: LeanEm
 function renderLawDecl(decl: Extract<SurfaceDecl, { tag: "LawDecl" }>, ctx: LeanEmitCtx): string {
   const name = leanIdent(decl.name);
   const uSuffix = renderUnivParams(decl.univParams);
+  const fnLocalTypes = new Map(ctx.localTypes);
   const paramsStr = decl.params
     .map((p) => {
+      const headTy = extractHeadTypeName(p.ty);
+      if (headTy) fnLocalTypes.set(p.name, headTy);
       const pMode: ExprMode = isBoolPropExpr(p.ty, ctx) ? "prop" : "type";
       const pName = leanIdent(p.name);
       const pTy = renderExpr(p.ty, ctx, pMode);
       return p.implicit ? `{${pName} : ${pTy}}` : `(${pName} : ${pTy})`;
     })
     .join(" ");
-  const goalStr = renderExpr(decl.goal, ctx, "prop");
-  const proofLines = renderTacticProofBody(decl.proof, ctx, "  ");
+  const bodyCtx: LeanEmitCtx = { ...ctx, localTypes: fnLocalTypes };
+  const goalStr = renderExpr(decl.goal, bodyCtx, "prop");
+  const proofLines = renderTacticProofBody(decl.proof, bodyCtx, "  ");
   return `theorem ${name}${uSuffix}${paramsStr ? ` ${paramsStr}` : ""} : ${goalStr} := by\n${proofLines.join("\n")}`;
 }
 
@@ -728,6 +833,8 @@ function createEmptyLeanCtx(): LeanEmitCtx {
   return {
     enumNames: new Set(),
     enumCtors: new Set(),
+    variantFieldTypes: new Map(),
+    localTypes: new Map(),
     defNames: [],
     boolFnNames: new Set(),
     recordTypeNames: new Map(),

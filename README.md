@@ -108,6 +108,10 @@ npx owl verify        # Cross-verify laws with local Lean 4 toolchain
 node --import @owl-lang/owl/register app.mts
 ```
 
+### 5. From-Scratch Proofs: Peano Natural Number Game
+
+See [`examples/natural_number_game.hoo`](./examples/natural_number_game.hoo) and [`examples/natural_number_game.mts`](./examples/natural_number_game.mts) for a complete 8-world Peano Natural Number Game (38 laws through `(a + b)^2`, cancellation, `le_antisymm`, and `le_total`) built from scratch without built-in `Nat` or linear tactics, verified by both Owl's CIC kernel and Lean 4.
+
 ---
 
 ## License
