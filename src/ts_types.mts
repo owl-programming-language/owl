@@ -546,33 +546,74 @@ type ExtractReturnType<S extends string> =
     : never;
 
 type ParseEnumLikeDecl<
-  Header extends string,
+  RawHeader extends string,
   AfterBrace extends string,
   Deps extends Record<string, unknown>,
   TMap extends Record<string, unknown>,
   Exports extends Record<string, unknown>,
   GenNames extends string,
-> = Trim<Header> extends `${infer Name}(${string})`
+> = Trim<RawHeader> extends `${infer Name}(${string}`
   ? HasNoIdentBreak<Trim<Name>> extends true
     ? SkipBraceBlock<AfterBrace> extends [string, infer Rest extends string]
       ? ParseDecls<Rest, Deps, TMap, Exports & Record<Trim<Name>, Record<string, any>>, GenNames | Trim<Name>>
       : Exports & { readonly $types: TMap }
     : Exports & { readonly $types: TMap }
-  : HasNoIdentBreak<Trim<Header>> extends true
-    ? SkipBraceBlock<AfterBrace> extends [infer VariantsStr extends string, infer Rest extends string]
-      ? ParseDecls<
-          Rest,
-          Deps,
-          TMap & Record<Trim<Header>, EnumUnion<SplitTopCommas<VariantsStr>, TMap, Deps, GenNames>>,
-          Exports & Record<Trim<Header>, EnumCtorNamespace<SplitTopCommas<VariantsStr>, TMap, Deps, GenNames>>,
-          GenNames
-        >
+  : (
+      Trim<RawHeader> extends `${infer HPart}:${string}` ? Trim<HPart> : Trim<RawHeader>
+    ) extends infer CleanHeader extends string
+    ? HasNoIdentBreak<CleanHeader> extends true
+      ? SkipBraceBlock<AfterBrace> extends [string, infer AfterFirstBrace extends string]
+        ? Trim<AfterFirstBrace> extends `(${string}{${infer BodyAfterBrace}`
+          ? SkipBraceBlock<BodyAfterBrace> extends [string, infer Rest extends string]
+            ? ParseDecls<Rest, Deps, TMap, Exports & Record<CleanHeader, Record<string, any>>, GenNames | CleanHeader>
+            : Exports & { readonly $types: TMap }
+          : ParseDecls<
+              AfterFirstBrace,
+              Deps,
+              TMap &
+                Record<
+                  CleanHeader,
+                  EnumUnion<
+                    SplitTopCommas<
+                      SkipBraceBlock<AfterBrace> extends [infer VStr extends string, string] ? VStr : ""
+                    >,
+                    TMap,
+                    Deps,
+                    GenNames
+                  >
+                >,
+              Exports &
+                Record<
+                  CleanHeader,
+                  EnumCtorNamespace<
+                    SplitTopCommas<
+                      SkipBraceBlock<AfterBrace> extends [infer VStr extends string, string] ? VStr : ""
+                    >,
+                    TMap,
+                    Deps,
+                    GenNames
+                  >
+                >,
+              GenNames
+            >
+        : Exports & { readonly $types: TMap }
       : Exports & { readonly $types: TMap }
     : Exports & { readonly $types: TMap };
 
+type ExtractImplicitTypeParams<
+  Items extends ReadonlyArray<string>,
+  Acc extends ReadonlyArray<string> = [],
+> = Items extends readonly [infer H extends string, ...infer T extends ReadonlyArray<string>]
+  ? H extends `${infer PName}:${infer PTy}`
+    ? IsTypeUniverse<Trim<PTy>> extends true
+      ? ExtractImplicitTypeParams<T, [...Acc, Trim<PName>]>
+      : ExtractImplicitTypeParams<T, Acc>
+    : ExtractImplicitTypeParams<T, Acc>
+  : Acc;
+
 type ParseFnTail<
   FnName extends string,
-  RawParams extends ReadonlyArray<string>,
+  RawImplParams extends ReadonlyArray<string>,
   AfterLParen extends string,
   Deps extends Record<string, unknown>,
   TMap extends Record<string, unknown>,
@@ -591,7 +632,11 @@ type ParseFnTail<
                 FnName,
                 BuildFnExport<
                   FnName,
-                  ClassifyParams<[...RawParams, ...SplitTopCommas<ParamsStr>], GenNames>,
+                  ClassifyParams<
+                    SplitTopCommas<ParamsStr>,
+                    GenNames,
+                    ExtractImplicitTypeParams<RawImplParams>
+                  >,
                   RetStr,
                   TMap,
                   Deps,

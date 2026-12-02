@@ -218,11 +218,23 @@ class Parser {
   private parseEnumDecl(): SurfaceDecl {
     const start = this.match("Keyword", "enum") ?? this.expect("Keyword", "inductive");
     const nameTok = this.expect("Ident");
-    const params = this.is("LParen") ? this.parseParamList() : [];
+    const implicitParams =
+      this.tryParse(() => {
+        const ps = this.parseImplicitParamList();
+        if (!this.is("LParen") && !this.is("Colon") && !this.is("LBrace")) {
+          throw new OwlError("Parser", "Expected enum header", this.source, this.peek().span);
+        }
+        return ps;
+      }) ?? [];
+    const firstGroup = this.is("LParen") ? this.parseParamList() : [];
+    const secondGroup = this.is("LParen") ? this.parseParamList() : undefined;
+    const params = [...implicitParams, ...firstGroup];
+    const targetSort = this.match("Colon") ? this.parseExpr() : undefined;
     this.expect("LBrace");
     const variants: SurfaceEnumVariant[] = [];
     while (!this.is("RBrace") && !this.is("EOF")) {
       const vTok = this.expect("Ident");
+      const vImplicit = this.is("LBrace") ? this.parseImplicitParamList() : [];
       const fields: SurfaceParam[] = [];
       if (this.match("LParen")) {
         while (!this.is("RParen") && !this.is("EOF")) {
@@ -242,7 +254,15 @@ class Parser {
         }
         this.expect("RParen");
       }
-      variants.push({ name: vTok.text, fields, span: vTok.span, nameSpan: vTok.span });
+      const returnType = this.match("Colon") ? this.parseExpr() : undefined;
+      variants.push({
+        name: vTok.text,
+        ...(vImplicit.length > 0 ? { implicitParams: vImplicit } : {}),
+        fields,
+        ...(returnType !== undefined ? { returnType } : {}),
+        span: vTok.span,
+        nameSpan: vTok.span,
+      });
       this.match("Comma");
     }
     this.expect("RBrace");
@@ -251,6 +271,8 @@ class Parser {
       name: nameTok.text,
       nameSpan: nameTok.span,
       params,
+      ...(secondGroup !== undefined ? { indices: secondGroup } : {}),
+      ...(targetSort !== undefined ? { targetSort } : {}),
       variants,
       span: start.span,
     };
@@ -793,6 +815,17 @@ class Parser {
   private parseMatch(): SurfaceExpr {
     const start = this.expect("Keyword", "match");
     const scrutinee = this.parseExpr();
+    let asName: string | undefined;
+    let asSpan: Span | undefined;
+    if (this.match("Keyword", "as")) {
+      const asTok = this.expect("Ident");
+      asName = asTok.text;
+      asSpan = asTok.span;
+    }
+    let returnMotive: SurfaceExpr | undefined;
+    if (this.match("Ident", "return")) {
+      returnMotive = this.parseExpr();
+    }
     this.expect("LBrace");
     const cases: SurfaceMatchCase[] = [];
     while (!this.is("RBrace") && !this.is("EOF")) {
@@ -845,7 +878,15 @@ class Parser {
       });
     }
     this.expect("RBrace");
-    return { tag: "Match", scrutinee, cases, span: start.span };
+    return {
+      tag: "Match",
+      scrutinee,
+      ...(asName !== undefined ? { asName } : {}),
+      ...(asSpan !== undefined ? { asSpan } : {}),
+      ...(returnMotive !== undefined ? { returnMotive } : {}),
+      cases,
+      span: start.span,
+    };
   }
 
   private parseBraceExpr(): SurfaceExpr {

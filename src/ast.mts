@@ -54,7 +54,9 @@ export interface SurfaceMatchCase {
 
 export interface SurfaceEnumVariant {
   readonly name: string;
+  readonly implicitParams?: ReadonlyArray<SurfaceParam>;
   readonly fields: ReadonlyArray<SurfaceParam>;
+  readonly returnType?: SurfaceExpr;
   readonly span?: Span;
   readonly nameSpan?: Span;
 }
@@ -130,6 +132,9 @@ export type SurfaceExpr =
   | {
       readonly tag: "Match";
       readonly scrutinee: SurfaceExpr;
+      readonly asName?: string;
+      readonly asSpan?: Span;
+      readonly returnMotive?: SurfaceExpr;
       readonly cases: ReadonlyArray<SurfaceMatchCase>;
       readonly span?: Span;
     }
@@ -211,6 +216,8 @@ export type SurfaceDecl =
       readonly name: string;
       readonly nameSpan?: Span;
       readonly params: ReadonlyArray<SurfaceParam>;
+      readonly indices?: ReadonlyArray<SurfaceParam>;
+      readonly targetSort?: SurfaceExpr;
       readonly variants: ReadonlyArray<SurfaceEnumVariant>;
       readonly span?: Span;
     }
@@ -299,7 +306,7 @@ export type CoreTerm =
       readonly enumName: string;
       readonly typeArgs?: ReadonlyArray<CoreTerm>;
       readonly variant: string;
-      readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm }>;
+      readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm; readonly erased?: boolean }>;
     }
   | {
       readonly tag: "Match";

@@ -14,6 +14,7 @@ import {
   evalCore,
   prettyValue,
   type GlobalEnv,
+  type Value,
 } from "./nbe.mts";
 import { parseProgram } from "./parser.mts";
 
@@ -244,28 +245,38 @@ export function completeHoo(
             const gEnum = checked.globals.get(targetType.enumName);
             const enumDef = gEnum?.tag === "Enum" ? gEnum : checked.enumDefs.get(targetType.enumName);
             if (enumDef) {
-              const typeEnv =
-                targetType.typeArgs.length === enumDef.params.length
-                  ? targetType.typeArgs
+              const paramSlice = targetType.typeArgs.slice(0, enumDef.params.length);
+              const typeEnv: Value[] =
+                paramSlice.length === enumDef.params.length
+                  ? [...paramSlice]
                   : enumDef.params.map((p, idx) =>
                       ({ tag: "VNeutral", ty: { tag: "VSort", level: 1 }, neu: { tag: "NVar", level: idx, debugName: p.name } }) as const,
                     );
-              const envDepth = typeEnv === targetType.typeArgs ? 0 : enumDef.params.length;
-              const envNames = typeEnv === targetType.typeArgs ? [] : enumDef.params.map((p) => p.name);
+              const envDepth = paramSlice.length === enumDef.params.length ? 0 : enumDef.params.length;
+              const envNames = paramSlice.length === enumDef.params.length ? [] : enumDef.params.map((p) => p.name);
               return enumDef.variants
                 .filter((v) => v.name.startsWith(prefix))
                 .map((v) => {
-                  const fieldsStr = v.fields
-                    .map((f) => `${f.name}: ${prettyValue(envDepth, evalCore(typeEnv, checked.globals, f.ty), envNames)}`)
-                    .join(", ");
+                  const explicitFields = v.fields.filter((f) => !f.implicit);
+                  const curEnv = [...typeEnv];
+                  const curNames = [...envNames];
+                  const renderedParts: string[] = [];
+                  for (const f of v.fields) {
+                    const ft = evalCore(curEnv, checked.globals, f.ty);
+                    if (!f.implicit) {
+                      renderedParts.push(`${f.name}: ${prettyValue(envDepth + curNames.length - envNames.length, ft, curNames)}`);
+                    }
+                    curEnv.push({ tag: "VNeutral", ty: ft, neu: { tag: "NVar", level: envDepth + curNames.length, debugName: f.name } });
+                    curNames.push(f.name);
+                  }
                   const detail =
-                    v.fields.length === 0
+                    explicitFields.length === 0
                       ? targetType.enumName
-                      : `(${fieldsStr}) -> ${targetType.enumName}`;
-                  if (v.fields.length === 0) {
+                      : `(${renderedParts.join(", ")}) -> ${targetType.enumName}`;
+                  if (explicitFields.length === 0) {
                     return { label: v.name, kind: "enumVariant" as const, detail };
                   }
-                  const snippetArgs = v.fields.map((f, idx) => `\${${idx + 1}:${f.name}}`).join(", ");
+                  const snippetArgs = explicitFields.map((f, idx) => `\${${idx + 1}:${f.name}}`).join(", ");
                   return {
                     label: v.name,
                     kind: "enumVariant" as const,

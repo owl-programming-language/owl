@@ -133,6 +133,9 @@ function evalRuntime(
     case "EnumVal": {
       const obj: Record<string, unknown> = { tag: term.variant };
       for (const f of term.fields) {
+        if (f.erased) {
+          continue;
+        }
         obj[f.name] = evalRuntime(f.val, env, globals, enumDefs);
       }
       return obj;
@@ -162,7 +165,7 @@ function evalRuntime(
       const enumDef = gEnum?.tag === "Enum" ? gEnum : enumDefs.get(term.enumName);
       const variantDef = enumDef?.variants.find((v) => v.name === scrut.tag);
       const boundVals: unknown[] = variantDef
-        ? variantDef.fields.map((f) => scrut[f.name])
+        ? variantDef.fields.map((f) => (f.implicit || f.isProp ? undefined : scrut[f.name]))
         : [];
       return evalRuntime(matched.body, [...env, ...boundVals], globals, enumDefs);
     }
@@ -249,6 +252,8 @@ function buildRuntimeFn(
       sortParamIndices.push(idx);
     } else if (p.isProp) {
       propParamIndices.push(idx);
+    } else if (p.implicit) {
+      sortParamIndices.push(idx);
     } else {
       dataParamIndices.push(idx);
     }
@@ -276,7 +281,7 @@ function buildRuntimeFn(
     let dataIdx = 0;
     for (let i = 0; i < def.params.length; i++) {
       const param = def.params[i]!;
-      if (isErasedParam(param.ty)) {
+      if (isErasedParam(param.ty) || param.implicit) {
         env[i] = undefined;
       } else if (param.isProp) {
         const ok = evalPropPredicate(param.ty, env.slice(0, i), fnGlobals, enumDefs);
@@ -328,12 +333,13 @@ export function compileCheckedProgram(program: CheckedProgram): Record<string, u
     } else if (entry.tag === "Enum") {
       const enumNamespace: Record<string, unknown> = {};
       for (const variant of entry.variants) {
-        if (variant.fields.length === 0) {
+        const runtimeFields = variant.fields.filter((f) => !f.implicit && !f.isProp);
+        if (runtimeFields.length === 0) {
           enumNamespace[variant.name] = { tag: variant.name };
         } else {
           enumNamespace[variant.name] = (...args: unknown[]) => {
             const obj: Record<string, unknown> = { tag: variant.name };
-            variant.fields.forEach((f, idx) => {
+            runtimeFields.forEach((f, idx) => {
               obj[f.name] = args[idx];
             });
             return obj;

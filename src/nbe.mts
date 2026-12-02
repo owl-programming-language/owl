@@ -43,13 +43,21 @@ export interface GlobalTypeDef {
 
 export interface GlobalEnumVariant {
   readonly name: string;
-  readonly fields: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm }>;
+  readonly fields: ReadonlyArray<{
+    readonly name: string;
+    readonly ty: CoreTerm;
+    readonly implicit?: boolean;
+    readonly isProp?: boolean;
+  }>;
+  readonly returnIndices?: ReadonlyArray<CoreTerm>;
 }
 
 export interface GlobalEnumDef {
   readonly tag: "Enum";
   readonly name: string;
   readonly params: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm; readonly implicit?: boolean }>;
+  readonly indices: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm }>;
+  readonly sortLevel: number;
   readonly variants: ReadonlyArray<GlobalEnumVariant>;
   readonly typeCtorVal?: Value;
   readonly typeCtorTy?: Value;
@@ -137,12 +145,18 @@ export type Value =
       readonly fields: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm; readonly isProp?: boolean }>;
     }
   | { readonly tag: "VRecord"; readonly fields: ReadonlyMap<string, Value> }
-  | { readonly tag: "VEnumType"; readonly enumName: string; readonly typeArgs: ReadonlyArray<Value> }
+  | {
+      readonly tag: "VEnumType";
+      readonly enumName: string;
+      readonly typeArgs: ReadonlyArray<Value>;
+      readonly isProp?: boolean;
+    }
   | {
       readonly tag: "VEnumVal";
       readonly enumName: string;
       readonly variant: string;
       readonly fields: ReadonlyArray<{ readonly name: string; readonly val: Value }>;
+      readonly isProp?: boolean;
     }
   | {
       readonly tag: "VEqType";
@@ -240,8 +254,16 @@ export function isKnownPropValue(val: Value): boolean {
   if (val.tag === "VProof") {
     return true;
   }
-  if (val.tag === "VNeutral" && val.ty !== null && val.ty.tag === "VEqType") {
+  if (val.tag === "VEnumVal" && val.isProp) {
     return true;
+  }
+  if (val.tag === "VNeutral" && val.ty !== null) {
+    if (val.ty.tag === "VEqType") {
+      return true;
+    }
+    if (val.ty.tag === "VEnumType" && val.ty.isProp) {
+      return true;
+    }
   }
   return false;
 }
@@ -271,9 +293,31 @@ export function areDefinitelyDisjoint(left: Value, right: Value): boolean {
       (right.tag === "VNat" && right.value === 0n && extractNatPred(left) !== null)) {
     return true;
   }
+  const lPred = extractNatPred(left);
+  const rPred = extractNatPred(right);
+  if (lPred !== null && rPred !== null && areDefinitelyDisjoint(lPred, rPred)) {
+    return true;
+  }
   if (left.tag === "VInt" && right.tag === "VInt") return left.value !== right.value;
   if (left.tag === "VBool" && right.tag === "VBool") return left.value !== right.value;
   if (left.tag === "VString" && right.tag === "VString") return left.value !== right.value;
+  if (left.tag === "VPrimType" && right.tag === "VPrimType") return left.kind !== right.kind;
+  if (
+    (left.tag === "VPrimType" && (right.tag === "VEnumType" || right.tag === "VRecordType" || right.tag === "VPi")) ||
+    (right.tag === "VPrimType" && (left.tag === "VEnumType" || left.tag === "VRecordType" || left.tag === "VPi"))
+  ) {
+    return true;
+  }
+  if (left.tag === "VEnumType" && right.tag === "VEnumType") {
+    if (left.enumName !== right.enumName) {
+      return true;
+    }
+    for (let i = 0; i < left.typeArgs.length && i < right.typeArgs.length; i++) {
+      if (areDefinitelyDisjoint(left.typeArgs[i]!, right.typeArgs[i]!)) {
+        return true;
+      }
+    }
+  }
   if (left.tag === "VEnumVal" && right.tag === "VEnumVal" && left.enumName === right.enumName) {
     if (left.variant !== right.variant) {
       return true;
@@ -553,10 +597,15 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
         throw new Error(`Unknown global '${term.name}'`);
       }
       if (entry.tag === "Enum") {
-        if (entry.params.length > 0 && entry.typeCtorVal) {
+        if ((entry.params.length + entry.indices.length) > 0 && entry.typeCtorVal) {
           return entry.typeCtorVal;
         }
-        return { tag: "VEnumType", enumName: entry.name, typeArgs: [] };
+        return {
+          tag: "VEnumType",
+          enumName: entry.name,
+          typeArgs: [],
+          ...(entry.sortLevel === 0 ? { isProp: true } : {}),
+        };
       }
       if (entry.tag === "Law") {
         return { tag: "VProof" };
@@ -643,19 +692,27 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
     }
     case "Field":
       return projectField(evalCore(env, globals, term.target), term.field);
-    case "EnumType":
+    case "EnumType": {
+      const gEnum = globals.get(term.enumName);
+      const isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
       return {
         tag: "VEnumType",
         enumName: term.enumName,
         typeArgs: (term.typeArgs ?? []).map((a) => evalCore(env, globals, a)),
+        ...(isProp ? { isProp: true } : {}),
       };
-    case "EnumVal":
+    }
+    case "EnumVal": {
+      const gEnum = globals.get(term.enumName);
+      const isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
       return {
         tag: "VEnumVal",
         enumName: term.enumName,
         variant: term.variant,
         fields: term.fields.map((f) => ({ name: f.name, val: evalCore(env, globals, f.val) })),
+        ...(isProp ? { isProp: true } : {}),
       };
+    }
     case "Match": {
       const scrutinee = evalCore(env, globals, term.scrutinee);
       if (term.enumName === "Nat") {
@@ -772,15 +829,19 @@ export function quoteNeutral(depth: number, neu: Neutral): CoreTerm {
       const enumDef = neu.globals.get(neu.enumName);
       const cases: CoreMatchCase[] = neu.cases.map((c) => {
         const variantDef = enumDef?.tag === "Enum" ? enumDef.variants.find((v) => v.name === c.variant) : undefined;
-        const freshVars: Value[] = c.bindings.map((bName, i) => {
+        const freshVars: Value[] = [];
+        const paramPrefix =
+          enumDef?.tag === "Enum" ? neu.typeArgs.slice(0, enumDef.params.length) : [];
+        for (let i = 0; i < c.bindings.length; i++) {
+          const bName = c.bindings[i]!;
           const fTy =
             neu.enumName === "Nat"
               ? ({ tag: "VPrimType", kind: "Nat" } as const)
-              : variantDef?.fields[i] && enumDef?.tag === "Enum" && neu.typeArgs.length >= enumDef.params.length
-                ? evalCore(neu.typeArgs, neu.globals, variantDef.fields[i]!.ty)
+              : variantDef?.fields[i] && enumDef?.tag === "Enum" && paramPrefix.length >= enumDef.params.length
+                ? evalCore([...paramPrefix, ...freshVars], neu.globals, variantDef.fields[i]!.ty)
                 : null;
-          return makeNeutralVar(depth + i, bName, fTy);
-        });
+          freshVars.push(makeNeutralVar(depth + i, bName, fTy));
+        }
         const bodyVal = evalCore([...c.env, ...freshVars], neu.globals, c.body);
         return {
           variant: c.variant,

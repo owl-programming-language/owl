@@ -65,24 +65,25 @@ function renderValueType(
       return `{ ${parts.join("; ")} }`;
     }
     case "VEnumType": {
-      if (exportedSet.has(val.enumName)) {
-        if (val.typeArgs.length > 0) {
-          const renderedArgs = val.typeArgs.map((a) =>
-            renderValueType(a, localTypeNames, exportedSet, globals, enumDefs, depth),
-          );
-          return `${val.enumName}<${renderedArgs.join(", ")}>`;
-        }
-        return val.enumName;
-      }
       const ed = enumDefs.get(val.enumName);
+      if (exportedSet.has(val.enumName)) {
+        const sortIndices = ed
+          ? ed.params.map((p, i) => (p.ty.tag === "Sort" ? i : -1)).filter((i) => i >= 0)
+          : val.typeArgs.map((_, i) => i);
+        const tsArgs = sortIndices
+          .filter((i) => i < val.typeArgs.length)
+          .map((i) => renderValueType(val.typeArgs[i]!, localTypeNames, exportedSet, globals, enumDefs, depth));
+        return tsArgs.length > 0 ? `${val.enumName}<${tsArgs.join(", ")}>` : val.enumName;
+      }
       if (!ed) return "unknown";
       return ed.variants
         .map((v) => {
-          if (v.fields.length === 0) {
+          const dataFields = v.fields.filter((f) => !f.implicit && !f.isProp);
+          if (dataFields.length === 0) {
             return `{ readonly tag: ${JSON.stringify(v.name)} }`;
           }
-          const fParts = v.fields.map((f) => {
-            const ft = evalCore(val.typeArgs, globals, f.ty);
+          const fParts = dataFields.map((f) => {
+            const ft = evalCore(val.typeArgs.slice(0, ed.params.length), globals, f.ty);
             return `readonly ${f.name}: ${renderValueType(ft, localTypeNames, exportedSet, globals, enumDefs, depth)}`;
           });
           return `{ readonly tag: ${JSON.stringify(v.name)}; ${fParts.join("; ")} }`;
@@ -124,11 +125,16 @@ function renderCoreType(
     }
   }
   if (term.tag === "EnumType" && exportedSet.has(term.enumName)) {
-    if (term.typeArgs && term.typeArgs.length > 0) {
-      const renderedArgs = term.typeArgs.map((a) =>
-        renderCoreType(a, env, localTypeNames, exportedSet, globals, enumDefs),
-      );
-      return `${term.enumName}<${renderedArgs.join(", ")}>`;
+    const ed = enumDefs.get(term.enumName);
+    const args = term.typeArgs ?? [];
+    const sortIndices = ed
+      ? ed.params.map((p, i) => (p.ty.tag === "Sort" ? i : -1)).filter((i) => i >= 0)
+      : args.map((_, i) => i);
+    const tsArgs = sortIndices
+      .filter((i) => i < args.length)
+      .map((i) => renderCoreType(args[i]!, env, localTypeNames, exportedSet, globals, enumDefs));
+    if (tsArgs.length > 0) {
+      return `${term.enumName}<${tsArgs.join(", ")}>`;
     }
     return term.enumName;
   }
@@ -183,40 +189,59 @@ export function generateHooDts(meta: OwlModuleMeta, hooFilePath: string): string
       lines.push(`export type ${name} = ${rendered};`);
       lines.push("");
     } else if (entry.tag === "Enum") {
-      if (entry.params.length === 0) {
-        typeEntries.push({ name });
-      }
-      valueExportNames.push(name);
       const enumEnv: Value[] = [];
       const enumLocalTypeNames = new Map<number, string>();
       const enumTpNames: string[] = [];
       for (let i = 0; i < entry.params.length; i++) {
-        const tp = `T${i}`;
-        enumTpNames.push(tp);
-        enumLocalTypeNames.set(i, tp);
-        enumEnv.push(makeNeutralVar(i, tp, { tag: "VSort", level: 1 }));
+        const p = entry.params[i]!;
+        if (p.ty.tag === "Sort") {
+          const tp = `T${enumTpNames.length}`;
+          enumTpNames.push(tp);
+          enumLocalTypeNames.set(i, tp);
+          enumEnv.push(makeNeutralVar(i, tp, { tag: "VSort", level: 1 }));
+        } else {
+          const pTy = evalCore(enumEnv, checked.globals, p.ty);
+          enumEnv.push(makeNeutralVar(i, p.name, pTy));
+        }
       }
+      if (enumTpNames.length === 0) {
+        typeEntries.push({ name });
+      }
+      valueExportNames.push(name);
       const tpClause = enumTpNames.length > 0 ? `<${enumTpNames.join(", ")}>` : "";
 
       const unionMembers = entry.variants.map((v) => {
-        if (v.fields.length === 0) {
-          return `{ readonly tag: ${JSON.stringify(v.name)} }`;
+        const curEnv = [...enumEnv];
+        const fParts: string[] = [];
+        for (const f of v.fields) {
+          const fVal = evalCore(curEnv, checked.globals, f.ty);
+          if (!f.implicit && !f.isProp && fVal.tag !== "VEqType") {
+            const tsTy = renderCoreType(f.ty, curEnv, enumLocalTypeNames, exportedSet, checked.globals, checked.enumDefs);
+            fParts.push(`readonly ${f.name}: ${tsTy}`);
+          }
+          curEnv.push(makeNeutralVar(curEnv.length, f.name, fVal));
         }
-        const fParts = v.fields.map((f) => {
-          const tsTy = renderCoreType(f.ty, enumEnv, enumLocalTypeNames, exportedSet, checked.globals, checked.enumDefs);
-          return `readonly ${f.name}: ${tsTy}`;
-        });
-        return `{ readonly tag: ${JSON.stringify(v.name)}; ${fParts.join("; ")} }`;
+        return fParts.length === 0
+          ? `{ readonly tag: ${JSON.stringify(v.name)} }`
+          : `{ readonly tag: ${JSON.stringify(v.name)}; ${fParts.join("; ")} }`;
       });
       lines.push(`export type ${name}${tpClause} = ${unionMembers.join(" | ")};`);
       const ctorProps = entry.variants.map((v) => {
-        if (v.fields.length === 0) {
+        const curEnv = [...enumEnv];
+        const renderedFields: Array<{ readonly name: string; readonly tsTy: string }> = [];
+        for (const f of v.fields) {
+          const fVal = evalCore(curEnv, checked.globals, f.ty);
+          if (!f.implicit && !f.isProp && fVal.tag !== "VEqType") {
+            renderedFields.push({
+              name: f.name,
+              tsTy: renderCoreType(f.ty, curEnv, enumLocalTypeNames, exportedSet, checked.globals, checked.enumDefs),
+            });
+          }
+          curEnv.push(makeNeutralVar(curEnv.length, f.name, fVal));
+        }
+        if (renderedFields.length === 0) {
           return `  readonly ${v.name}: { readonly tag: ${JSON.stringify(v.name)} };`;
         }
-        const renderedFields = v.fields.map((f) => ({
-          name: f.name,
-          tsTy: renderCoreType(f.ty, enumEnv, enumLocalTypeNames, exportedSet, checked.globals, checked.enumDefs),
-        }));
         const argsStr = renderedFields.map((rf) => `${rf.name}: ${rf.tsTy}`).join(", ");
         const usedTps = enumTpNames.filter((tp) =>
           renderedFields.some((rf) => new RegExp(`\\b${tp}\\b`).test(rf.tsTy)),
@@ -246,6 +271,8 @@ export function generateHooDts(meta: OwlModuleMeta, hooFilePath: string): string
           env.push(makeNeutralVar(i, tpName, domVal));
         } else if (p.isProp) {
           hasProof = true;
+          env.push(makeNeutralVar(i, p.name, domVal));
+        } else if (p.implicit) {
           env.push(makeNeutralVar(i, p.name, domVal));
         } else {
           const tsTy = renderCoreType(p.ty, env, localTypeNames, exportedSet, fnGlobals, checked.enumDefs);
