@@ -27,7 +27,7 @@ export function DEFAULT_ROOST_TOML(projectName: string): string {
   return [
     "[roost]",
     `name = ${JSON.stringify(projectName)}`,
-    'version = "0.2.0"',
+    'version = "0.2.1"',
     'include = ["."]',
     "",
     "[cast]",
@@ -136,7 +136,7 @@ function parseTomlBool(raw: string): boolean {
 
 export function parseRoostToml(text: string): RoostConfig {
   let name = "owl-project";
-  let version = "0.2.0";
+  let version = "0.2.1";
   let include: string[] = ["."];
   let dts = true;
   let ts = false;

@@ -25,7 +25,7 @@ test("Roost.toml & built owl CLI (init, check, cast, cast --check) and compiled 
 
   const verRes = spawnSync("node", [distCliPath, "--version"], { encoding: "utf8" });
   assert.equal(verRes.status, 0, verRes.stderr);
-  assert.equal(verRes.stdout.trim(), "0.2.0");
+  assert.equal(verRes.stdout.trim(), "0.2.1");
 
   const helpRes = spawnSync("node", [distCliPath, "--help"], { encoding: "utf8" });
   assert.equal(helpRes.status, 0, helpRes.stderr);

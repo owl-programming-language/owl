@@ -1,6 +1,6 @@
 {
   "name": "owl-lang",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "The Owl Programming Language — isomorphic entry package re-exporting @owl-lang/owl and the owl CLI.",
   "keywords": [
     "owl",
@@ -60,7 +60,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@owl-lang/owl": "0.2.0"
+    "@owl-lang/owl": "0.2.1"
   },
   "publishConfig": {
     "access": "public"
