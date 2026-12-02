@@ -22,6 +22,7 @@ export interface GlobalFnDef {
   readonly fullType: CoreTerm;
   readonly body: CoreTerm;
   readonly value: Value;
+  readonly moduleGlobals?: GlobalEnv;
 }
 
 export interface GlobalTypeDef {
@@ -42,7 +43,16 @@ export interface GlobalEnumDef {
   readonly variants: ReadonlyArray<GlobalEnumVariant>;
 }
 
-export type GlobalEntry = GlobalFnDef | GlobalTypeDef | GlobalEnumDef;
+export interface GlobalLawDef {
+  readonly tag: "Law";
+  readonly name: string;
+  readonly params: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm; readonly isProp: boolean }>;
+  readonly goal: CoreTerm;
+  readonly fullType: CoreTerm;
+  readonly moduleGlobals?: GlobalEnv;
+}
+
+export type GlobalEntry = GlobalFnDef | GlobalTypeDef | GlobalEnumDef | GlobalLawDef;
 export type GlobalEnv = ReadonlyMap<string, GlobalEntry>;
 
 export interface NeutralMatchCase {
@@ -132,6 +142,9 @@ export function applyClosure(closure: Closure, arg: Value): Value {
 export function applyVal(fnVal: Value, arg: Value, globals: GlobalEnv): Value {
   if (fnVal.tag === "VLam") {
     return applyClosure(fnVal.body, arg);
+  }
+  if (fnVal.tag === "VProof") {
+    return { tag: "VProof" };
   }
   if (fnVal.tag === "VNeutral") {
     let resultTy: VType | null = null;
@@ -375,6 +388,9 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
       }
       if (entry.tag === "Enum") {
         return { tag: "VEnumType", enumName: entry.name };
+      }
+      if (entry.tag === "Law") {
+        return { tag: "VProof" };
       }
       return entry.value;
     }

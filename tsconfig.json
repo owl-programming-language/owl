@@ -6,11 +6,19 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "allowImportingTsExtensions": true,
+    "allowArbitraryExtensions": true,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.mts", "scripts/**/*.mts", "examples/**/*.mts", "test/**/*.mts"]
+  "include": [
+    "src/**/*.mts",
+    "scripts/**/*.mts",
+    "examples/**/*.mts",
+    "examples/**/*.d.hoo.ts",
+    "test/**/*.mts",
+    "test/**/*.d.hoo.ts"
+  ]
 }

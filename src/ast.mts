@@ -169,7 +169,28 @@ export type SurfaceExpr =
       readonly span?: Span;
     };
 
+export interface SurfaceImportItem {
+  readonly imported: string;
+  readonly importedSpan: Span;
+  readonly local: string;
+  readonly localSpan: Span;
+}
+
 export type SurfaceDecl =
+  | {
+      readonly tag: "ImportDecl";
+      readonly items: ReadonlyArray<SurfaceImportItem>;
+      readonly specifier: string;
+      readonly specifierSpan: Span;
+      readonly span?: Span;
+    }
+  | {
+      readonly tag: "UseDecl";
+      readonly moduleName: string;
+      readonly moduleSpan: Span;
+      readonly items: ReadonlyArray<SurfaceImportItem>;
+      readonly span?: Span;
+    }
   | {
       readonly tag: "TypeDecl";
       readonly name: string;

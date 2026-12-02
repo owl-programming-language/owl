@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CompletionItemKind,
   createConnection,
@@ -25,11 +28,16 @@ import {
   type OwlAnalysisResult,
   type OwlCompletionItem,
 } from "../analysis.mts";
-import { extractHooRegions, type HooRegion } from "./regions.mts";
+import type { CheckOptions, ImportedModuleInfo } from "../check.mts";
+import { generateHooDts } from "../dts_gen.mts";
+import { OwlError, type Span } from "../errors.mts";
+import { loadHooModule } from "../module.mts";
+import { extractHooRegions, extractTsImports, type HooRegion } from "./regions.mts";
 
 interface AnalyzedRegion {
   readonly region: HooRegion;
   readonly analysis: OwlAnalysisResult;
+  readonly checkOptions?: CheckOptions;
 }
 
 interface CachedDoc {
@@ -41,16 +49,225 @@ const connection = createConnection(ProposedFeatures.all);
 const documents = new TextDocuments(TextDocument);
 const docCache = new Map<string, CachedDoc>();
 
+function isHooDoc(doc: TextDocument): boolean {
+  return doc.languageId === "hoo" || doc.uri.endsWith(".hoo");
+}
+
+function getDocTextForUri(uri: string): string | null {
+  const openDoc = documents.get(uri);
+  if (openDoc) {
+    return openDoc.getText();
+  }
+  if (uri.startsWith("file://")) {
+    try {
+      return fs.readFileSync(fileURLToPath(uri), "utf8");
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function findOpenDocByFsPath(absPath: string): TextDocument | undefined {
+  const targetUri = pathToFileURL(path.resolve(absPath)).href;
+  return documents.get(targetUri);
+}
+
+function buildSourceOverrides(): Map<string, string> {
+  const overrides = new Map<string, string>();
+  for (const d of documents.all()) {
+    if (d.uri.startsWith("file://") && d.uri.endsWith(".hoo")) {
+      overrides.set(path.resolve(fileURLToPath(d.uri)), d.getText());
+    }
+  }
+  return overrides;
+}
+
+function shiftSpan(span: Span, delta: number): Span {
+  if (delta === 0) return span;
+  return { ...span, offset: span.offset + delta };
+}
+
+function shiftModuleSpans(info: ImportedModuleInfo, docUri: string, startOffset: number): ImportedModuleInfo {
+  const defSpans = new Map<string, Span>();
+  const defUris = new Map<string, string>();
+  if (info.defSpans) {
+    for (const [k, s] of info.defSpans) {
+      const existingUri = info.defUris?.get(k);
+      if (existingUri && existingUri !== docUri) {
+        defSpans.set(k, s);
+        defUris.set(k, existingUri);
+      } else {
+        defSpans.set(k, shiftSpan(s, startOffset));
+        defUris.set(k, docUri);
+      }
+    }
+  }
+  const recordFieldSpans = new Map<string, Map<string, Span>>();
+  const fieldDefUris = new Map<string, Map<string, string>>();
+  if (info.recordFieldSpans) {
+    for (const [sig, m] of info.recordFieldSpans) {
+      const shifted = new Map<string, Span>();
+      const uris = new Map<string, string>();
+      for (const [f, s] of m) {
+        const existingUri = info.fieldDefUris?.get(sig)?.get(f);
+        if (existingUri && existingUri !== docUri) {
+          shifted.set(f, s);
+          uris.set(f, existingUri);
+        } else {
+          shifted.set(f, shiftSpan(s, startOffset));
+          uris.set(f, docUri);
+        }
+      }
+      recordFieldSpans.set(sig, shifted);
+      fieldDefUris.set(sig, uris);
+    }
+  }
+  const enumVariantSpans = new Map<string, Map<string, Span>>();
+  const enumVariantDefUris = new Map<string, Map<string, string>>();
+  if (info.enumVariantSpans) {
+    for (const [eName, m] of info.enumVariantSpans) {
+      const shifted = new Map<string, Span>();
+      const uris = new Map<string, string>();
+      for (const [v, s] of m) {
+        const existingUri = info.enumVariantDefUris?.get(eName)?.get(v);
+        if (existingUri && existingUri !== docUri) {
+          shifted.set(v, s);
+          uris.set(v, existingUri);
+        } else {
+          shifted.set(v, shiftSpan(s, startOffset));
+          uris.set(v, docUri);
+        }
+      }
+      enumVariantSpans.set(eName, shifted);
+      enumVariantDefUris.set(eName, uris);
+    }
+  }
+  return {
+    checked: info.checked,
+    uri: docUri,
+    defSpans,
+    defUris,
+    recordFieldSpans,
+    fieldDefUris,
+    enumVariantSpans,
+    enumVariantDefUris,
+  };
+}
+
+function analyzeHooFile(
+  absPath: string,
+  stack: ReadonlyArray<string> = [],
+): ImportedModuleInfo {
+  const resolved = path.resolve(absPath);
+  if (stack.includes(resolved)) {
+    const cycle = [...stack, resolved].map((p) => path.basename(p)).join(" -> ");
+    throw new OwlError("Module", `Circular Owl import detected: ${cycle}`);
+  }
+  const targetUri = pathToFileURL(resolved).href;
+  const openDoc = findOpenDocByFsPath(resolved);
+  const source = openDoc ? openDoc.getText() : fs.readFileSync(resolved, "utf8");
+  const nextStack = [...stack, resolved];
+  const res = analyzeHoo(
+    source,
+    {
+      importResolver: (spec, span) => {
+        const childPath = path.resolve(path.dirname(resolved), spec);
+        try {
+          return analyzeHooFile(childPath, nextStack);
+        } catch (err) {
+          if (err instanceof OwlError) throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new OwlError("Module", `Failed to import '${spec}': ${msg}`, source, span);
+        }
+      },
+    },
+    targetUri,
+  );
+  return {
+    ...res.moduleInfo,
+    uri: targetUri,
+  };
+}
+
+function buildCheckOptionsForRegion(
+  doc: TextDocument,
+  region: HooRegion,
+  priorModules: ReadonlyMap<string, ImportedModuleInfo>,
+): CheckOptions {
+  const docDir = doc.uri.startsWith("file://")
+    ? path.dirname(fileURLToPath(doc.uri))
+    : process.cwd();
+  const baseStack =
+    doc.uri.startsWith("file://") && isHooDoc(doc)
+      ? [path.resolve(fileURLToPath(doc.uri))]
+      : [];
+
+  const modules = new Map<string, ImportedModuleInfo>();
+  if (region.deps.length > 0) {
+    const tsImports = new Map<string, string>();
+    for (const imp of extractTsImports(doc.getText())) {
+      tsImports.set(imp.localName, imp.specifier);
+    }
+    for (const dep of region.deps) {
+      const localMod = priorModules.get(dep.sourceIdent);
+      if (localMod) {
+        modules.set(dep.alias, localMod);
+        continue;
+      }
+      const spec = tsImports.get(dep.sourceIdent);
+      if (spec && spec.endsWith(".hoo")) {
+        try {
+          const targetPath = path.resolve(docDir, spec);
+          modules.set(dep.alias, analyzeHooFile(targetPath, baseStack));
+        } catch {
+          // Leave missing so checker reports clear module diagnostic
+        }
+      }
+    }
+  }
+
+  return {
+    ...(modules.size > 0 ? { modules } : {}),
+    importResolver: (spec, span) => {
+      const childPath = path.resolve(docDir, spec);
+      try {
+        return analyzeHooFile(childPath, baseStack);
+      } catch (err) {
+        if (err instanceof OwlError) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new OwlError("Module", `Failed to import '${spec}': ${msg}`, region.code, span);
+      }
+    },
+  };
+}
+
+function extractRegionsForDoc(doc: TextDocument): HooRegion[] {
+  const text = doc.getText();
+  if (isHooDoc(doc)) {
+    return [{ startOffset: 0, endOffset: text.length, code: text, deps: [] }];
+  }
+  return extractHooRegions(text);
+}
+
 function getOrAnalyzeDocument(doc: TextDocument): CachedDoc {
   const existing = docCache.get(doc.uri);
   if (existing && existing.version === doc.version) {
     return existing;
   }
-  const rawRegions = extractHooRegions(doc.getText());
-  const analyzed: AnalyzedRegion[] = rawRegions.map((region) => ({
-    region,
-    analysis: analyzeHoo(region.code),
-  }));
+  const rawRegions = extractRegionsForDoc(doc);
+  const localModules = new Map<string, ImportedModuleInfo>();
+  const analyzed: AnalyzedRegion[] = rawRegions.map((region) => {
+    const checkOptions = buildCheckOptionsForRegion(doc, region, localModules);
+    const analysis = analyzeHoo(region.code, checkOptions, doc.uri);
+    if (region.bindingName) {
+      localModules.set(
+        region.bindingName,
+        shiftModuleSpans(analysis.moduleInfo, doc.uri, region.startOffset),
+      );
+    }
+    return { region, analysis, checkOptions };
+  });
   const entry: CachedDoc = { version: doc.version, regions: analyzed };
   docCache.set(doc.uri, entry);
   return entry;
@@ -113,6 +330,41 @@ function mapCompletionKind(kind: OwlCompletionItem["kind"]): CompletionItemKind 
     case "keyword":
     case "tactic":
       return CompletionItemKind.Keyword;
+    case "law":
+      return CompletionItemKind.Property;
+  }
+}
+
+function revalidateOpenDependents(): void {
+  for (const openDoc of documents.all()) {
+    docCache.delete(openDoc.uri);
+    validateDocument(openDoc);
+  }
+}
+
+function syncDtsOnSave(doc: TextDocument): void {
+  if (!isHooDoc(doc) || !doc.uri.startsWith("file://")) {
+    return;
+  }
+  const cached = getOrAnalyzeDocument(doc);
+  const hasErrors = cached.regions.some((r) => r.analysis.diagnostics.length > 0);
+  if (hasErrors) {
+    return;
+  }
+  try {
+    const hooPath = path.resolve(fileURLToPath(doc.uri));
+    const meta = loadHooModule(hooPath, { sourceOverrides: buildSourceOverrides() });
+    const dts = generateHooDts(meta, hooPath);
+    const dtsPath = path.join(
+      path.dirname(hooPath),
+      `${path.basename(hooPath, ".hoo")}.d.hoo.ts`,
+    );
+    const prev = fs.existsSync(dtsPath) ? fs.readFileSync(dtsPath, "utf8") : null;
+    if (prev !== dts) {
+      fs.writeFileSync(dtsPath, dts, "utf8");
+    }
+  } catch {
+    // Non-fatal: diagnostics already surfaced in editor
   }
 }
 
@@ -133,7 +385,15 @@ documents.onDidOpen((event) => {
 });
 
 documents.onDidChangeContent((change) => {
-  validateDocument(change.document);
+  if (isHooDoc(change.document)) {
+    revalidateOpenDependents();
+  } else {
+    validateDocument(change.document);
+  }
+});
+
+documents.onDidSave((event) => {
+  syncDtsOnSave(event.document);
 });
 
 documents.onDidClose((event) => {
@@ -181,6 +441,15 @@ connection.onDefinition((params) => {
   if (!hover?.defSpan) return null;
 
   const rel = spanToRangeOffsets(hover.defSpan);
+  if (hover.defUri) {
+    const targetText = getDocTextForUri(hover.defUri);
+    if (targetText === null) return null;
+    const targetDoc = TextDocument.create(hover.defUri, "hoo", 0, targetText);
+    return Location.create(hover.defUri, {
+      start: targetDoc.positionAt(rel.start),
+      end: targetDoc.positionAt(rel.end),
+    });
+  }
   return Location.create(doc.uri, {
     start: doc.positionAt(found.region.startOffset + rel.start),
     end: doc.positionAt(found.region.startOffset + rel.end),
@@ -218,14 +487,28 @@ connection.onCompletion((params): CompletionItem[] => {
   if (!doc) return [];
 
   const docOffset = doc.offsetAt(params.position);
-  const regions = extractHooRegions(doc.getText());
-  const region = regions.find(
+  const regions = extractRegionsForDoc(doc);
+  const idx = regions.findIndex(
     (r) => docOffset >= r.startOffset && docOffset <= r.endOffset,
   );
-  if (!region) return [];
+  if (idx < 0) return [];
+  const region = regions[idx]!;
 
+  const localModules = new Map<string, ImportedModuleInfo>();
+  for (let i = 0; i < idx; i++) {
+    const prev = regions[i]!;
+    if (prev.bindingName) {
+      const prevOpts = buildCheckOptionsForRegion(doc, prev, localModules);
+      const prevRes = analyzeHoo(prev.code, prevOpts, doc.uri);
+      localModules.set(
+        prev.bindingName,
+        shiftModuleSpans(prevRes.moduleInfo, doc.uri, prev.startOffset),
+      );
+    }
+  }
+  const checkOptions = buildCheckOptionsForRegion(doc, region, localModules);
   const innerOffset = docOffset - region.startOffset;
-  const items = completeHoo(region.code, innerOffset);
+  const items = completeHoo(region.code, innerOffset, checkOptions);
   return items.map((item) => ({
     label: item.label,
     kind: mapCompletionKind(item.kind),

@@ -47,17 +47,42 @@ export interface CompletionTargetInfo {
 export interface ScopeSymbolInfo {
   readonly name: string;
   readonly detail: string;
-  readonly kind: "var" | "fn" | "type" | "enum";
+  readonly kind: "var" | "fn" | "type" | "enum" | "law";
+}
+
+export interface ImportedModuleInfo {
+  readonly checked: CheckedProgram;
+  readonly uri?: string;
+  readonly defSpans?: ReadonlyMap<string, Span>;
+  readonly defUris?: ReadonlyMap<string, string>;
+  readonly recordFieldSpans?: ReadonlyMap<string, ReadonlyMap<string, Span>>;
+  readonly fieldDefUris?: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  readonly enumVariantSpans?: ReadonlyMap<string, ReadonlyMap<string, Span>>;
+  readonly enumVariantDefUris?: ReadonlyMap<string, ReadonlyMap<string, string>>;
+}
+
+export interface CheckOptions {
+  readonly modules?: ReadonlyMap<string, ImportedModuleInfo>;
+  readonly importResolver?: (specifier: string, span: Span) => ImportedModuleInfo;
+}
+
+export interface ModuleCompletionTarget {
+  readonly moduleName: string;
+  readonly mod: ImportedModuleInfo;
 }
 
 export interface AnalysisCollector {
   readonly diagnostics: AnalysisDiagnostic[];
   readonly hovers: HoverRecord[];
   readonly defSpans: Map<string, Span>;
+  readonly defUris: Map<string, string>;
   readonly recordFieldSpans: Map<string, Map<string, Span>>;
+  readonly fieldDefUris: Map<string, Map<string, string>>;
   readonly enumVariantSpans: Map<string, Map<string, Span>>;
+  readonly enumVariantDefUris: Map<string, Map<string, string>>;
   readonly completionToken: string;
   completionHit: CompletionTargetInfo | null;
+  moduleCompletionHit: ModuleCompletionTarget | null;
   scopeAtCompletion: ScopeSymbolInfo[];
 }
 
@@ -72,6 +97,8 @@ export interface LocalBinding {
 
 export interface CheckCtx {
   readonly globals: Map<string, GlobalEntry>;
+  readonly enumDefs: Map<string, GlobalEnumDef>;
+  readonly modules: ReadonlyMap<string, ImportedModuleInfo>;
   readonly locals: ReadonlyArray<LocalBinding>;
   readonly env: ReadonlyArray<Value>;
   readonly source: string;
@@ -85,13 +112,20 @@ export interface LawCheckResult {
 
 export interface CheckedProgram {
   readonly globals: GlobalEnv;
+  readonly enumDefs: ReadonlyMap<string, GlobalEnumDef>;
   readonly declOrder: ReadonlyArray<string>;
   readonly laws: ReadonlyArray<LawCheckResult>;
 }
 
-function emptyCtx(source: string, collector?: AnalysisCollector): CheckCtx {
+function emptyCtx(
+  source: string,
+  collector?: AnalysisCollector,
+  modules: ReadonlyMap<string, ImportedModuleInfo> = new Map(),
+): CheckCtx {
   return {
     globals: new Map(),
+    enumDefs: new Map(),
+    modules,
     locals: [],
     env: [],
     source,
@@ -111,6 +145,8 @@ function pushLocal(
   const fresh = makeNeutralVar(level, name, ty);
   return {
     globals: ctx.globals,
+    enumDefs: ctx.enumDefs,
+    modules: ctx.modules,
     locals: [
       ...ctx.locals,
       { name, ty, tyCore, isProp, level, ...(defSpan !== undefined ? { defSpan } : {}) },
@@ -197,10 +233,12 @@ function captureScopeSymbols(ctx: CheckCtx): ScopeSymbolInfo[] {
     }
   }
   for (const [name, g] of ctx.globals) {
-    if (seen.has(name)) continue;
+    if (name.includes("::") || seen.has(name)) continue;
     seen.add(name);
+    const evalGlobals =
+      g.tag === "Fn" || g.tag === "Law" ? (g.moduleGlobals ?? ctx.globals) : ctx.globals;
     if (g.tag === "Fn") {
-      const fnTy = evalCore([], ctx.globals, g.fullType);
+      const fnTy = evalCore([], evalGlobals, g.fullType);
       out.push({ name, detail: prettyValue(0, fnTy, []), kind: "fn" });
     } else if (g.tag === "TypeAlias") {
       out.push({ name, detail: prettyValue(0, g.value, []), kind: "type" });
@@ -210,6 +248,9 @@ function captureScopeSymbols(ctx: CheckCtx): ScopeSymbolInfo[] {
         detail: `enum ${name} { ${g.variants.map((v) => v.name).join(", ")} }`,
         kind: "enum",
       });
+    } else if (g.tag === "Law") {
+      const lawTy = evalCore([], evalGlobals, g.fullType);
+      out.push({ name, detail: prettyValue(0, lawTy, []), kind: "law" });
     }
   }
   return out;
@@ -512,6 +553,8 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
     }
     const nextCtx: CheckCtx = {
       globals: ctx.globals,
+      enumDefs: ctx.enumDefs,
+      modules: ctx.modules,
       locals: [
         ...ctx.locals,
         {
@@ -739,6 +782,8 @@ function refineCtxAtLevel(ctx: CheckCtx, level: number, refinedVal: Value): Chec
   }
   return {
     globals: ctx.globals,
+    enumDefs: ctx.enumDefs,
+    modules: ctx.modules,
     locals: newLocals,
     env: newEnv,
     source: ctx.source,
@@ -762,8 +807,9 @@ function checkMatch(
   }
 
   const enumName = scrut.ty.enumName;
-  const enumDef = ctx.globals.get(enumName);
-  if (!enumDef || enumDef.tag !== "Enum") {
+  const gEnum = ctx.globals.get(enumName);
+  const enumDef = gEnum?.tag === "Enum" ? gEnum : ctx.enumDefs.get(enumName);
+  if (!enumDef) {
     throw new OwlError("Type", `Unknown enum '${enumName}'`, ctx.source, expr.scrutinee.span);
   }
 
@@ -812,18 +858,20 @@ function checkMatch(
     }
 
     const variantDefSpan = ctx.collector?.enumVariantSpans.get(enumName)?.get(vDef.name);
+    const variantDefUri = ctx.collector?.enumVariantDefUris.get(enumName)?.get(vDef.name);
     if (c.qualifierSpan) {
       recordHover(
         ctx,
         c.qualifierSpan,
         `\`\`\`owl\nenum ${enumName} { ${enumDef.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
         ctx.collector?.defSpans.get(enumName),
+        ctx.collector?.defUris.get(enumName),
       );
     }
     if (c.variantSpan) {
       const fieldsSig = vDef.fields.map((f) => `${f.name}: ${prettyValue(0, evalCore([], ctx.globals, f.ty), [])}`).join(", ");
       const sig = vDef.fields.length === 0 ? `${enumName}.${vDef.name}` : `${enumName}.${vDef.name}(${fieldsSig})`;
-      recordHover(ctx, c.variantSpan, `\`\`\`owl\n(variant) ${sig}\n\`\`\``, variantDefSpan);
+      recordHover(ctx, c.variantSpan, `\`\`\`owl\n(variant) ${sig}\n\`\`\``, variantDefSpan, variantDefUri);
     }
 
     let branchCtx = ctx;
@@ -996,13 +1044,17 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       const g = ctx.globals.get(expr.name);
       if (g) {
         const defSpan = ctx.collector?.defSpans.get(expr.name);
+        const defUri = ctx.collector?.defUris.get(expr.name);
+        const evalGlobals =
+          g.tag === "Fn" || g.tag === "Law" ? (g.moduleGlobals ?? ctx.globals) : ctx.globals;
         if (g.tag === "Fn") {
-          const fnTy = evalCore([], ctx.globals, g.fullType);
+          const fnTy = evalCore([], evalGlobals, g.fullType);
           recordHover(
             ctx,
             expr.span,
             `\`\`\`owl\nfn ${expr.name}: ${prettyValue(0, fnTy, [])}\n\`\`\``,
             defSpan,
+            defUri,
           );
           return {
             term: { tag: "Global", name: expr.name },
@@ -1015,6 +1067,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             expr.span,
             `\`\`\`owl\ntype ${expr.name} = ${prettyValue(0, g.value, [])}\n\`\`\``,
             defSpan,
+            defUri,
           );
           return {
             term: { tag: "Global", name: expr.name },
@@ -1027,10 +1080,25 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             expr.span,
             `\`\`\`owl\nenum ${expr.name} { ${g.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
             defSpan,
+            defUri,
           );
           return {
             term: { tag: "EnumType", enumName: expr.name },
             ty: { tag: "VSort", level: 1 },
+          };
+        }
+        if (g.tag === "Law") {
+          const lawTy = evalCore([], evalGlobals, g.fullType);
+          recordHover(
+            ctx,
+            expr.span,
+            `\`\`\`owl\nlaw ${expr.name}: ${prettyValue(0, lawTy, [])}\n\`\`\``,
+            defSpan,
+            defUri,
+          );
+          return {
+            term: { tag: "Global", name: expr.name },
+            ty: lawTy,
           };
         }
       }
@@ -1135,6 +1203,8 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       }
       const nextCtx: CheckCtx = {
         globals: ctx.globals,
+        enumDefs: ctx.enumDefs,
+        modules: ctx.modules,
         locals: [
           ...ctx.locals,
           {
@@ -1201,9 +1271,9 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       if (expr.spread !== null) {
         const base = infer(ctx, expr.spread);
         const baseFields = unwrapRecordType(ctx, base.ty, expr.spread.span);
-        const fieldDefMap = ctx.collector?.recordFieldSpans.get(
-          recordSigKey(baseFields.map((bf) => bf.name)),
-        );
+        const sig = recordSigKey(baseFields.map((bf) => bf.name));
+        const fieldDefMap = ctx.collector?.recordFieldSpans.get(sig);
+        const fieldUriMap = ctx.collector?.fieldDefUris.get(sig);
         const overrides = new Map<string, { readonly val: SurfaceExpr; readonly span?: Span }>();
         for (const f of expr.fields) {
           const bf = baseFields.find((item) => item.name === f.name);
@@ -1221,6 +1291,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
               f.span,
               `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, bf.ty, localNames(ctx))}\n\`\`\``,
               fieldDefMap?.get(f.name),
+              fieldUriMap?.get(f.name),
             );
           }
           overrides.set(f.name, { val: f.val, span: f.span });
@@ -1273,9 +1344,9 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
         };
       }
 
-      const fieldDefMap = ctx.collector?.recordFieldSpans.get(
-        recordSigKey(inferredFields.map((f) => f.name)),
-      );
+      const sig = recordSigKey(inferredFields.map((f) => f.name));
+      const fieldDefMap = ctx.collector?.recordFieldSpans.get(sig);
+      const fieldUriMap = ctx.collector?.fieldDefUris.get(sig);
       for (const f of inferredFields) {
         if (f.span) {
           recordHover(
@@ -1283,6 +1354,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             f.span,
             `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, f.res.ty, localNames(ctx))}\n\`\`\``,
             fieldDefMap?.get(f.name),
+            fieldUriMap?.get(f.name),
           );
         }
       }
@@ -1301,13 +1373,16 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
 
     case "Field": {
       if (expr.target.tag === "Var") {
-        const g = ctx.globals.get(expr.target.name);
+        const targetName = expr.target.name;
+        const hasLocal = ctx.locals.some((b) => b.name === targetName && b.level >= 0);
+        const g = !hasLocal ? ctx.globals.get(targetName) : undefined;
         if (g && g.tag === "Enum") {
           recordHover(
             ctx,
             expr.target.span,
             `\`\`\`owl\nenum ${g.name} { ${g.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
             ctx.collector?.defSpans.get(g.name),
+            ctx.collector?.defUris.get(g.name),
           );
           if (ctx.collector && expr.field === ctx.collector.completionToken) {
             ctx.collector.completionHit = {
@@ -1331,12 +1406,14 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             );
           }
           const vDefSpan = ctx.collector?.enumVariantSpans.get(g.name)?.get(variant.name);
+          const vDefUri = ctx.collector?.enumVariantDefUris.get(g.name)?.get(variant.name);
           if (variant.fields.length === 0) {
             recordHover(
               ctx,
               expr.span,
               `\`\`\`owl\n${g.name}.${variant.name}: ${g.name}\n\`\`\``,
               vDefSpan,
+              vDefUri,
             );
             return {
               term: { tag: "EnumVal", enumName: g.name, variant: variant.name, fields: [] },
@@ -1365,10 +1442,96 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             expr.span,
             `\`\`\`owl\n${g.name}.${variant.name}: ${prettyValue(0, ctorTyVal, [])}\n\`\`\``,
             vDefSpan,
+            vDefUri,
           );
           return {
             term: ctorTerm,
             ty: ctorTyVal,
+          };
+        }
+
+        const mod = !hasLocal && !g ? ctx.modules.get(expr.target.name) : undefined;
+        if (mod) {
+          recordHover(
+            ctx,
+            expr.target.span,
+            `\`\`\`owl\nmodule ${expr.target.name}\n\`\`\``,
+            mod.uri ? { line: 1, col: 1, offset: 0, length: 0 } : undefined,
+            mod.uri,
+          );
+          if (ctx.collector && expr.field === ctx.collector.completionToken) {
+            ctx.collector.moduleCompletionHit = { moduleName: expr.target.name, mod };
+            ctx.collector.scopeAtCompletion = captureScopeSymbols(ctx);
+            return {
+              term: { tag: "Lit", lit: { tag: "Unit" } },
+              ty: { tag: "VPrimType", kind: "Unit" },
+            };
+          }
+          const entry = !expr.field.includes("::")
+            ? mod.checked.globals.get(expr.field)
+            : undefined;
+          if (!entry || !mod.checked.declOrder.includes(expr.field)) {
+            throw new OwlError(
+              "Type",
+              `Module '${expr.target.name}' has no exported declaration '${expr.field}'`,
+              ctx.source,
+              expr.span,
+            );
+          }
+          const memberDefSpan = mod.defSpans?.get(expr.field);
+          const memberDefUri = mod.defUris?.get(expr.field) ?? mod.uri;
+          const qKey = `${expr.target.name}::${expr.field}`;
+          if (entry.tag === "Enum") {
+            recordHover(
+              ctx,
+              expr.span,
+              `\`\`\`owl\nenum ${entry.name} { ${entry.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+              memberDefSpan,
+              memberDefUri,
+            );
+            return {
+              term: { tag: "EnumType", enumName: entry.name },
+              ty: { tag: "VSort", level: 1 },
+            };
+          }
+          if (entry.tag === "TypeAlias") {
+            recordHover(
+              ctx,
+              expr.span,
+              `\`\`\`owl\ntype ${expr.field} = ${prettyValue(0, entry.value, [])}\n\`\`\``,
+              memberDefSpan,
+              memberDefUri,
+            );
+            return {
+              term: { tag: "Global", name: qKey },
+              ty: entry.ty,
+            };
+          }
+          if (entry.tag === "Fn") {
+            const fnTy = evalCore([], entry.moduleGlobals ?? mod.checked.globals, entry.fullType);
+            recordHover(
+              ctx,
+              expr.span,
+              `\`\`\`owl\nfn ${expr.field}: ${prettyValue(0, fnTy, [])}\n\`\`\``,
+              memberDefSpan,
+              memberDefUri,
+            );
+            return {
+              term: { tag: "Global", name: qKey },
+              ty: fnTy,
+            };
+          }
+          const lawTy = evalCore([], entry.moduleGlobals ?? mod.checked.globals, entry.fullType);
+          recordHover(
+            ctx,
+            expr.span,
+            `\`\`\`owl\nlaw ${expr.field}: ${prettyValue(0, lawTy, [])}\n\`\`\``,
+            memberDefSpan,
+            memberDefUri,
+          );
+          return {
+            term: { tag: "Global", name: qKey },
+            ty: lawTy,
           };
         }
       }
@@ -1396,14 +1559,15 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           expr.span,
         );
       }
-      const fieldDefMap = ctx.collector?.recordFieldSpans.get(
-        recordSigKey(fields.map((item) => item.name)),
-      );
+      const fieldSig = recordSigKey(fields.map((item) => item.name));
+      const fieldDefMap = ctx.collector?.recordFieldSpans.get(fieldSig);
+      const fieldUriMap = ctx.collector?.fieldDefUris.get(fieldSig);
       recordHover(
         ctx,
         expr.span,
         `\`\`\`owl\n(field) ${expr.field}: ${prettyValue(ctx.env.length, f.ty, localNames(ctx))}\n\`\`\``,
         fieldDefMap?.get(expr.field),
+        fieldUriMap?.get(expr.field),
       );
       return {
         term: { tag: "Field", target: targetRes.term, field: expr.field },
@@ -1619,26 +1783,239 @@ function wrapLambdas(
   return fullBodyCore;
 }
 
+function bindImportedItems(
+  ctx: CheckCtx,
+  mod: ImportedModuleInfo,
+  items: ReadonlyArray<{
+    readonly imported: string;
+    readonly importedSpan: Span;
+    readonly local: string;
+    readonly localSpan: Span;
+  }>,
+  moduleLabel: string,
+): void {
+  const { collector, source } = ctx;
+  for (const item of items) {
+    const entry = !item.imported.includes("::")
+      ? mod.checked.globals.get(item.imported)
+      : undefined;
+    if (!entry || !mod.checked.declOrder.includes(item.imported)) {
+      throw new OwlError(
+        "Type",
+        `Module '${moduleLabel}' has no exported declaration '${item.imported}'`,
+        source,
+        item.importedSpan,
+      );
+    }
+    if (ctx.globals.has(item.local)) {
+      throw new OwlError(
+        "Type",
+        `Duplicate top-level declaration '${item.local}'`,
+        source,
+        item.localSpan,
+      );
+    }
+
+    ctx.globals.set(item.local, entry);
+    if (entry.tag === "Enum") {
+      ctx.enumDefs.set(entry.name, entry);
+    }
+
+    const remoteDefSpan = mod.defSpans?.get(item.imported);
+    const remoteDefUri = mod.defUris?.get(item.imported) ?? mod.uri;
+    const localDefSpan = remoteDefSpan ?? item.localSpan;
+
+    if (collector) {
+      if (remoteDefSpan) {
+        collector.defSpans.set(item.local, remoteDefSpan);
+      } else {
+        collector.defSpans.set(item.local, item.localSpan);
+      }
+      if (remoteDefUri) {
+        collector.defUris.set(item.local, remoteDefUri);
+      }
+
+      if (entry.tag === "TypeAlias" && entry.value.tag === "VRecordType") {
+        const sig = recordSigKey(entry.value.fields.map((f) => f.name));
+        const fieldSpans = mod.recordFieldSpans?.get(sig);
+        if (fieldSpans && !collector.recordFieldSpans.has(sig)) {
+          collector.recordFieldSpans.set(sig, new Map(fieldSpans));
+        }
+        const fieldUris = mod.fieldDefUris?.get(sig);
+        if (fieldUris && !collector.fieldDefUris.has(sig)) {
+          collector.fieldDefUris.set(sig, new Map(fieldUris));
+        } else if (remoteDefUri && fieldSpans && !collector.fieldDefUris.has(sig)) {
+          const uriMap = new Map<string, string>();
+          for (const k of fieldSpans.keys()) {
+            uriMap.set(k, remoteDefUri);
+          }
+          collector.fieldDefUris.set(sig, uriMap);
+        }
+      }
+
+      if (entry.tag === "Enum") {
+        const vSpans = mod.enumVariantSpans?.get(entry.name);
+        if (vSpans && !collector.enumVariantSpans.has(entry.name)) {
+          collector.enumVariantSpans.set(entry.name, new Map(vSpans));
+        }
+        const vUris = mod.enumVariantDefUris?.get(entry.name);
+        if (vUris && !collector.enumVariantDefUris.has(entry.name)) {
+          collector.enumVariantDefUris.set(entry.name, new Map(vUris));
+        } else if (remoteDefUri && vSpans && !collector.enumVariantDefUris.has(entry.name)) {
+          const uriMap = new Map<string, string>();
+          for (const k of vSpans.keys()) {
+            uriMap.set(k, remoteDefUri);
+          }
+          collector.enumVariantDefUris.set(entry.name, uriMap);
+        }
+      }
+    }
+
+    const evalGlobals =
+      entry.tag === "Fn" || entry.tag === "Law"
+        ? (entry.moduleGlobals ?? mod.checked.globals)
+        : mod.checked.globals;
+    let hoverMd = `\`\`\`owl\n${item.imported}\n\`\`\``;
+    if (entry.tag === "TypeAlias") {
+      hoverMd = `\`\`\`owl\ntype ${item.imported} = ${prettyValue(0, entry.value, [])}\n\`\`\``;
+    } else if (entry.tag === "Enum") {
+      hoverMd = `\`\`\`owl\nenum ${entry.name} { ${entry.variants.map((v) => v.name).join(", ")} }\n\`\`\``;
+    } else if (entry.tag === "Fn") {
+      hoverMd = `\`\`\`owl\nfn ${item.imported}: ${prettyValue(0, evalCore([], evalGlobals, entry.fullType), [])}\n\`\`\``;
+    } else if (entry.tag === "Law") {
+      hoverMd = `\`\`\`owl\nlaw ${item.imported}: ${prettyValue(0, evalCore([], evalGlobals, entry.fullType), [])}\n\`\`\``;
+    }
+    recordHover(ctx, item.importedSpan, hoverMd, localDefSpan, remoteDefUri);
+    if (item.localSpan.offset !== item.importedSpan.offset) {
+      recordHover(ctx, item.localSpan, hoverMd, localDefSpan, remoteDefUri);
+    }
+  }
+}
+
 export function checkProgram(
   decls: ReadonlyArray<SurfaceDecl>,
   source: string,
   collector?: AnalysisCollector,
+  options?: CheckOptions,
 ): CheckedProgram {
-  const ctx = emptyCtx(source, collector);
+  const modules = options?.modules ?? new Map<string, ImportedModuleInfo>();
+  const ctx = emptyCtx(source, collector, modules);
   const declOrder: string[] = [];
   const laws: LawCheckResult[] = [];
 
+  for (const [modName, mod] of modules) {
+    for (const [eName, eVal] of mod.checked.enumDefs) {
+      if (!ctx.enumDefs.has(eName)) {
+        ctx.enumDefs.set(eName, eVal);
+      }
+    }
+    if (collector && mod.recordFieldSpans) {
+      for (const [sig, fieldMap] of mod.recordFieldSpans) {
+        if (!collector.recordFieldSpans.has(sig)) {
+          collector.recordFieldSpans.set(sig, new Map(fieldMap));
+        }
+        const uriMap = mod.fieldDefUris?.get(sig);
+        if (uriMap && !collector.fieldDefUris.has(sig)) {
+          collector.fieldDefUris.set(sig, new Map(uriMap));
+        } else if (mod.uri && !collector.fieldDefUris.has(sig)) {
+          const m = new Map<string, string>();
+          for (const k of fieldMap.keys()) m.set(k, mod.uri);
+          collector.fieldDefUris.set(sig, m);
+        }
+      }
+    }
+    if (collector && mod.enumVariantSpans) {
+      for (const [eName, vMap] of mod.enumVariantSpans) {
+        if (!collector.enumVariantSpans.has(eName)) {
+          collector.enumVariantSpans.set(eName, new Map(vMap));
+        }
+        const uriMap = mod.enumVariantDefUris?.get(eName);
+        if (uriMap && !collector.enumVariantDefUris.has(eName)) {
+          collector.enumVariantDefUris.set(eName, new Map(uriMap));
+        } else if (mod.uri && !collector.enumVariantDefUris.has(eName)) {
+          const m = new Map<string, string>();
+          for (const k of vMap.keys()) m.set(k, mod.uri);
+          collector.enumVariantDefUris.set(eName, m);
+        }
+      }
+    }
+    for (const expName of mod.checked.declOrder) {
+      const entry = mod.checked.globals.get(expName);
+      if (!entry) continue;
+      const qKey = `${modName}::${expName}`;
+      ctx.globals.set(qKey, entry);
+      if (collector) {
+        const sp = mod.defSpans?.get(expName);
+        if (sp) collector.defSpans.set(qKey, sp);
+        const u = mod.defUris?.get(expName) ?? mod.uri;
+        if (u) collector.defUris.set(qKey, u);
+      }
+    }
+  }
+
+  const registerDeclName = (name: string, span?: Span): void => {
+    if (ctx.globals.has(name)) {
+      throw new OwlError("Type", `Duplicate top-level declaration '${name}'`, source, span);
+    }
+    if (collector && span) {
+      collector.defSpans.set(name, span);
+    }
+  };
+
   for (const decl of decls) {
     try {
-      if (ctx.globals.has(decl.name)) {
-        throw new OwlError("Type", `Duplicate top-level declaration '${decl.name}'`, source, decl.nameSpan ?? decl.span);
-      }
-      if (collector && decl.nameSpan) {
-        collector.defSpans.set(decl.name, decl.nameSpan);
-      }
-
       switch (decl.tag) {
+        case "ImportDecl": {
+          if (!options?.importResolver) {
+            throw new OwlError(
+              "Module",
+              `'import ... from "${decl.specifier}"' requires a file-based .hoo module loader or 'use Mod.{ ... }' inside hoo(deps, ...)`,
+              source,
+              decl.specifierSpan,
+            );
+          }
+          const mod = options.importResolver(decl.specifier, decl.specifierSpan);
+          if (mod.uri) {
+            recordHover(
+              ctx,
+              decl.specifierSpan,
+              `\`\`\`owl\nmodule "${decl.specifier}"\n\`\`\``,
+              { line: 1, col: 1, offset: 0, length: 0 },
+              mod.uri,
+            );
+          }
+          for (const [eName, eVal] of mod.checked.enumDefs) {
+            if (!ctx.enumDefs.has(eName)) {
+              ctx.enumDefs.set(eName, eVal);
+            }
+          }
+          bindImportedItems(ctx, mod, decl.items, decl.specifier);
+          break;
+        }
+
+        case "UseDecl": {
+          const mod = modules.get(decl.moduleName);
+          if (!mod) {
+            throw new OwlError(
+              "Module",
+              `Unknown module dependency '${decl.moduleName}'. Pass it to hoo({ ${decl.moduleName} }, \`...\`)`,
+              source,
+              decl.moduleSpan,
+            );
+          }
+          recordHover(
+            ctx,
+            decl.moduleSpan,
+            `\`\`\`owl\nmodule ${decl.moduleName}\n\`\`\``,
+            mod.uri ? { line: 1, col: 1, offset: 0, length: 0 } : undefined,
+            mod.uri,
+          );
+          bindImportedItems(ctx, mod, decl.items, decl.moduleName);
+          break;
+        }
+
         case "TypeDecl": {
+          registerDeclName(decl.name, decl.nameSpan ?? decl.span);
           let curCtx = ctx;
           const paramDefs: Array<{ readonly name: string; readonly ty: CoreTerm; readonly isProp: boolean }> = [];
           for (const p of decl.params) {
@@ -1679,6 +2056,7 @@ export function checkProgram(
         }
 
         case "EnumDecl": {
+          registerDeclName(decl.name, decl.nameSpan ?? decl.span);
           const seenVariants = new Set<string>();
           const variants: GlobalEnumVariant[] = [];
           const variantSpanMap = new Map<string, Span>();
@@ -1729,6 +2107,7 @@ export function checkProgram(
           }
           const enumDef: GlobalEnumDef = { tag: "Enum", name: decl.name, variants };
           ctx.globals.set(decl.name, enumDef);
+          ctx.enumDefs.set(decl.name, enumDef);
           declOrder.push(decl.name);
           recordHover(
             ctx,
@@ -1740,6 +2119,7 @@ export function checkProgram(
         }
 
         case "FnDecl": {
+          registerDeclName(decl.name, decl.nameSpan ?? decl.span);
           const header = checkParamsHeader(ctx, decl.params, decl.retType);
           const fnTyVal = evalCore([], ctx.globals, header.fullTypeCore);
           recordHover(
@@ -1748,6 +2128,8 @@ export function checkProgram(
             `\`\`\`owl\nfn ${decl.name}: ${prettyValue(0, fnTyVal, [])}\n\`\`\``,
             decl.nameSpan,
           );
+
+          const snapshotGlobals = new Map(ctx.globals);
 
           // Register signature placeholder first if collector is active so even a buggy body
           // doesn't break downstream law references during live editing!
@@ -1760,14 +2142,15 @@ export function checkProgram(
               retType: header.retTypeCore,
               fullType: header.fullTypeCore,
               body: placeholderBody,
-              value: evalCore([], ctx.globals, placeholderBody),
+              value: evalCore([], snapshotGlobals, placeholderBody),
+              moduleGlobals: snapshotGlobals,
             });
             declOrder.push(decl.name);
           }
 
           const bodyCore = check(header.innerCtx, decl.body, header.retTypeVal);
           const fullBodyCore = wrapLambdas(header.paramDefs, bodyCore);
-          const value = evalCore([], ctx.globals, fullBodyCore);
+          const value = evalCore([], snapshotGlobals, fullBodyCore);
           const fnDef: GlobalFnDef = {
             tag: "Fn",
             name: decl.name,
@@ -1776,6 +2159,7 @@ export function checkProgram(
             fullType: header.fullTypeCore,
             body: fullBodyCore,
             value,
+            moduleGlobals: snapshotGlobals,
           };
           ctx.globals.set(decl.name, fnDef);
           if (!collector) {
@@ -1785,6 +2169,7 @@ export function checkProgram(
         }
 
         case "LawDecl": {
+          registerDeclName(decl.name, decl.nameSpan ?? decl.span);
           const header = checkParamsHeader(ctx, decl.params, decl.goal);
           if (header.retSortLevel !== 0) {
             throw new OwlError(
@@ -1795,9 +2180,20 @@ export function checkProgram(
             );
           }
           const goalDisplay = formatTypeCode(header.innerCtx, header.retTypeVal);
+          const lawGlobals = new Map(ctx.globals);
+          const lawEntry: GlobalEntry = {
+            tag: "Law",
+            name: decl.name,
+            params: header.paramDefs,
+            goal: header.retTypeCore,
+            fullType: header.fullTypeCore,
+            moduleGlobals: lawGlobals,
+          };
           try {
             check(header.innerCtx, decl.proof, header.retTypeVal);
             laws.push({ name: decl.name, goal: header.retTypeCore });
+            ctx.globals.set(decl.name, lawEntry);
+            declOrder.push(decl.name);
             recordHover(
               ctx,
               decl.nameSpan,
@@ -1806,6 +2202,8 @@ export function checkProgram(
             );
           } catch (proofErr) {
             if (collector && proofErr instanceof OwlError) {
+              ctx.globals.set(decl.name, lawEntry);
+              declOrder.push(decl.name);
               recordHover(
                 ctx,
                 decl.nameSpan,
@@ -1829,7 +2227,7 @@ export function checkProgram(
         collector.diagnostics.push({
           phase: err.phase,
           message: err.rawMessage,
-          span: err.span ?? decl.nameSpan ?? decl.span,
+          span: err.span ?? decl.span,
         });
       } else {
         throw err;
@@ -1837,5 +2235,5 @@ export function checkProgram(
     }
   }
 
-  return { globals: ctx.globals, declOrder, laws };
+  return { globals: ctx.globals, enumDefs: ctx.enumDefs, declOrder, laws };
 }

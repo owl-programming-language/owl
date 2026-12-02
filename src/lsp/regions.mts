@@ -1,7 +1,19 @@
+export interface HooDepRef {
+  readonly alias: string;
+  readonly sourceIdent: string;
+}
+
 export interface HooRegion {
   readonly startOffset: number;
   readonly endOffset: number;
   readonly code: string;
+  readonly bindingName?: string;
+  readonly deps: ReadonlyArray<HooDepRef>;
+}
+
+export interface TsHooImportRef {
+  readonly localName: string;
+  readonly specifier: string;
 }
 
 function isIdentChar(ch: string): boolean {
@@ -74,6 +86,61 @@ function findClosingBacktick(text: string, contentStart: number): { endOffset: n
   return { endOffset: -1, hasInterpolation };
 }
 
+function parseDepsObject(raw: string): HooDepRef[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  if (inner === "") {
+    return [];
+  }
+  const deps: HooDepRef[] = [];
+  for (const part of inner.split(",")) {
+    const item = part.trim();
+    if (!item) continue;
+    const colonIdx = item.indexOf(":");
+    if (colonIdx >= 0) {
+      const alias = item.slice(0, colonIdx).trim();
+      const sourceIdent = item.slice(colonIdx + 1).trim();
+      if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(alias) || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(sourceIdent)) {
+        return null;
+      }
+      deps.push({ alias, sourceIdent });
+    } else {
+      if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(item)) {
+        return null;
+      }
+      deps.push({ alias: item, sourceIdent: item });
+    }
+  }
+  return deps;
+}
+
+function findPreviousBindingName(docText: string, hooStart: number): string | undefined {
+  const windowStart = Math.max(0, hooStart - 160);
+  const before = docText.slice(windowStart, hooStart);
+  const m = /(?:^|[\n;{}])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*$/.exec(
+    before,
+  );
+  return m?.[1];
+}
+
+export function extractTsImports(docText: string): TsHooImportRef[] {
+  const refs: TsHooImportRef[] = [];
+  const nsRegex =
+    /^\s*import\s+(?:\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)|([A-Za-z_$][A-Za-z0-9_$]*))\s+from\s+["']([^"']+)["']/gm;
+  let m: RegExpExecArray | null;
+  while ((m = nsRegex.exec(docText)) !== null) {
+    const localName = m[1] ?? m[2];
+    const specifier = m[3];
+    if (localName && specifier) {
+      refs.push({ localName, specifier });
+    }
+  }
+  return refs;
+}
+
 export function extractHooRegions(docText: string): HooRegion[] {
   const regions: HooRegion[] = [];
   let i = 0;
@@ -128,11 +195,31 @@ export function extractHooRegions(docText: string): HooRegion[] {
       (i === 0 || !isIdentChar(docText[i - 1]!)) &&
       (i + 3 >= docText.length || !isIdentChar(docText[i + 3]!))
     ) {
+      const bindingName = findPreviousBindingName(docText, i);
       let j = skipWhitespace(docText, i + 3);
       let isParenCall = false;
+      let deps: HooDepRef[] = [];
       if (docText[j] === "(") {
         isParenCall = true;
         j = skipWhitespace(docText, j + 1);
+        if (docText[j] === "{") {
+          const braceStart = j;
+          j += 1;
+          let depth = 1;
+          while (j < docText.length && depth > 0) {
+            if (docText[j] === "{") depth += 1;
+            else if (docText[j] === "}") depth -= 1;
+            j += 1;
+          }
+          const parsedDeps = parseDepsObject(docText.slice(braceStart, j));
+          j = skipWhitespace(docText, j);
+          if (parsedDeps !== null && docText[j] === ",") {
+            deps = parsedDeps;
+            j = skipWhitespace(docText, j + 1);
+          } else {
+            j = braceStart;
+          }
+        }
       }
       if (docText[j] === "`") {
         const startOffset = j + 1;
@@ -145,6 +232,8 @@ export function extractHooRegions(docText: string): HooRegion[] {
                 startOffset,
                 endOffset,
                 code: docText.slice(startOffset, endOffset),
+                ...(bindingName !== undefined ? { bindingName } : {}),
+                deps,
               });
               i = afterClose + 1;
               continue;
@@ -154,6 +243,8 @@ export function extractHooRegions(docText: string): HooRegion[] {
               startOffset,
               endOffset,
               code: docText.slice(startOffset, endOffset),
+              ...(bindingName !== undefined ? { bindingName } : {}),
+              deps,
             });
             i = endOffset + 1;
             continue;

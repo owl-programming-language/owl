@@ -71,7 +71,7 @@
       "patterns": [
         {
           "name": "keyword.control.hoo",
-          "match": "\\b(if|else|match|case|let|by|in)\\b"
+          "match": "\\b(import|from|use|as|if|else|match|case|let|by|in)\\b"
         },
         {
           "name": "storage.type.hoo",

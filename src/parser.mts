@@ -4,6 +4,7 @@ import type {
   SurfaceDecl,
   SurfaceEnumVariant,
   SurfaceExpr,
+  SurfaceImportItem,
   SurfaceMatchCase,
   SurfaceParam,
   SurfaceRecordFieldVal,
@@ -85,6 +86,10 @@ class Parser {
     const tok = this.peek();
     if (tok.kind === "Keyword") {
       switch (tok.text) {
+        case "import":
+          return this.parseImportDecl();
+        case "use":
+          return this.parseUseDecl();
         case "type":
           return this.parseTypeDecl();
         case "enum":
@@ -97,10 +102,68 @@ class Parser {
     }
     throw new OwlError(
       "Parser",
-      `Expected top-level declaration ('type', 'enum', 'fn', or 'law'), got '${tok.text}'`,
+      `Expected top-level declaration ('import', 'use', 'type', 'enum', 'fn', or 'law'), got '${tok.text}'`,
       this.source,
       tok.span,
     );
+  }
+
+  private parseImportItem(): SurfaceImportItem {
+    const importedTok = this.expect("Ident");
+    let local = importedTok.text;
+    let localSpan = importedTok.span;
+    if (this.match("Keyword", "as")) {
+      const aliasTok = this.expect("Ident");
+      local = aliasTok.text;
+      localSpan = aliasTok.span;
+    }
+    return {
+      imported: importedTok.text,
+      importedSpan: importedTok.span,
+      local,
+      localSpan,
+    };
+  }
+
+  private parseImportItemList(): SurfaceImportItem[] {
+    this.expect("LBrace");
+    const items: SurfaceImportItem[] = [];
+    while (!this.is("RBrace") && !this.is("EOF")) {
+      items.push(this.parseImportItem());
+      if (!this.match("Comma")) {
+        break;
+      }
+    }
+    this.expect("RBrace");
+    return items;
+  }
+
+  private parseImportDecl(): SurfaceDecl {
+    const start = this.expect("Keyword", "import");
+    const items = this.parseImportItemList();
+    this.expect("Keyword", "from");
+    const specTok = this.expect("String");
+    return {
+      tag: "ImportDecl",
+      items,
+      specifier: specTok.text,
+      specifierSpan: specTok.span,
+      span: start.span,
+    };
+  }
+
+  private parseUseDecl(): SurfaceDecl {
+    const start = this.expect("Keyword", "use");
+    const modTok = this.expect("Ident");
+    this.expect("Dot");
+    const items = this.is("LBrace") ? this.parseImportItemList() : [this.parseImportItem()];
+    return {
+      tag: "UseDecl",
+      moduleName: modTok.text,
+      moduleSpan: modTok.span,
+      items,
+      span: start.span,
+    };
   }
 
   private parseParamList(): SurfaceParam[] {

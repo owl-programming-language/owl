@@ -1,0 +1,35 @@
+import {
+  Wallet,
+  totalFunds,
+  settle,
+  refund,
+  settle_keeps_books_balanced,
+  refund_keeps_books_balanced,
+} from "./escrow_core.hoo"
+
+fn settleThenRefund(
+  w: Wallet,
+  settleAmt: Nat,
+  fee: Nat,
+  refundAmt: Nat,
+  prfSettle: (settleAmt <= w.escrow) && (fee <= settleAmt),
+  prfRefund: refundAmt <= (w.escrow - settleAmt)
+) -> Wallet {
+  let w1 = settle(w, settleAmt, fee, prfSettle);
+  refund(w1, refundAmt, prfRefund)
+}
+
+law settle_then_refund_balanced(
+  w: Wallet,
+  settleAmt: Nat,
+  fee: Nat,
+  refundAmt: Nat,
+  prfSettle: (settleAmt <= w.escrow) && (fee <= settleAmt),
+  prfRefund: refundAmt <= (w.escrow - settleAmt)
+) : totalFunds(settleThenRefund(w, settleAmt, fee, refundAmt, prfSettle, prfRefund)) === totalFunds(w) {
+  let w1 = settle(w, settleAmt, fee, prfSettle);
+  trans(
+    refund_keeps_books_balanced(w1, refundAmt, prfRefund),
+    settle_keeps_books_balanced(w, settleAmt, fee, prfSettle)
+  )
+}

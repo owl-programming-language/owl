@@ -1,0 +1,53 @@
+type Wallet = {
+  buyer: Nat,
+  seller: Nat,
+  platform: Nat,
+  escrow: Nat,
+}
+
+fn totalFunds(w: Wallet) -> Nat {
+  w.buyer + w.seller + w.platform + w.escrow
+}
+
+fn settle(
+  w: Wallet,
+  amount: Nat,
+  fee: Nat,
+  prf: (amount <= w.escrow) && (fee <= amount)
+) -> Wallet {
+  {
+    buyer: w.buyer,
+    seller: w.seller + (amount - fee),
+    platform: w.platform + fee,
+    escrow: w.escrow - amount,
+  }
+}
+
+fn refund(
+  w: Wallet,
+  amount: Nat,
+  prf: amount <= w.escrow
+) -> Wallet {
+  {
+    ...w,
+    buyer: w.buyer + amount,
+    escrow: w.escrow - amount,
+  }
+}
+
+law settle_keeps_books_balanced(
+  w: Wallet,
+  amount: Nat,
+  fee: Nat,
+  prf: (amount <= w.escrow) && (fee <= amount)
+) : totalFunds(settle(w, amount, fee, prf)) === totalFunds(w) {
+  by linear
+}
+
+law refund_keeps_books_balanced(
+  w: Wallet,
+  amount: Nat,
+  prf: amount <= w.escrow
+) : totalFunds(refund(w, amount, prf)) === totalFunds(w) {
+  by linear
+}

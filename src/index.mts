@@ -1,17 +1,81 @@
-import { checkProgram, type CheckedProgram } from "./check.mts";
+import {
+  checkProgram,
+  type CheckOptions,
+  type CheckedProgram,
+  type ImportedModuleInfo,
+} from "./check.mts";
 import { compileCheckedProgram } from "./codegen.mts";
+import { generateHooDts } from "./dts_gen.mts";
 import { OwlError } from "./errors.mts";
+import {
+  attachOwlMeta,
+  extractOwlMeta,
+  loadHooModule,
+  metaToImportedInfo,
+  OWL_META,
+  type OwlModuleMeta,
+} from "./module.mts";
 import { parseProgram } from "./parser.mts";
 import type { HooModule, InferTypes, OwlProof } from "./ts_types.mts";
 
-export { OwlError, type HooModule, type InferTypes, type OwlProof };
+export {
+  OWL_META,
+  OwlError,
+  generateHooDts,
+  loadHooModule,
+  type HooModule,
+  type InferTypes,
+  type OwlModuleMeta,
+  type OwlProof,
+};
 
-export function inspectHoo(code: string): CheckedProgram {
+export function inspectHoo(code: string, options?: CheckOptions): CheckedProgram {
   const decls = parseProgram(code);
-  return checkProgram(decls, code);
+  return checkProgram(decls, code, undefined, options);
 }
 
-export function hoo<const Code extends string>(code: Code): HooModule<Code> {
-  const checked = inspectHoo(code);
-  return compileCheckedProgram(checked) as HooModule<Code>;
+export function hoo<const Code extends string>(code: Code): HooModule<Code>;
+export function hoo<const Deps extends Record<string, object>, const Code extends string>(
+  deps: Deps,
+  code: Code,
+): HooModule<Code, Deps>;
+export function hoo(
+  codeOrDeps: string | Record<string, object>,
+  maybeCode?: string,
+): unknown {
+  let code: string;
+  const modules = new Map<string, ImportedModuleInfo>();
+
+  if (typeof codeOrDeps === "string") {
+    code = codeOrDeps;
+  } else {
+    code = maybeCode ?? "";
+    for (const [alias, depObj] of Object.entries(codeOrDeps)) {
+      const depMeta = extractOwlMeta(depObj);
+      if (!depMeta) {
+        throw new OwlError(
+          "Module",
+          `Dependency '${alias}' passed to hoo(deps, code) is not an Owl module or .hoo import`,
+        );
+      }
+      modules.set(alias, metaToImportedInfo(depMeta));
+    }
+  }
+
+  const options: CheckOptions | undefined = modules.size > 0 ? { modules } : undefined;
+  const checked = inspectHoo(code, options);
+  const runtimeExports = compileCheckedProgram(checked);
+  const meta: OwlModuleMeta = {
+    filePath: "<inline>",
+    uri: "",
+    checked,
+    runtimeExports,
+    defSpans: new Map(),
+    defUris: new Map(),
+    recordFieldSpans: new Map(),
+    fieldDefUris: new Map(),
+    enumVariantSpans: new Map(),
+    enumVariantDefUris: new Map(),
+  };
+  return attachOwlMeta(runtimeExports, meta);
 }

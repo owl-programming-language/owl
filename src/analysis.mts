@@ -2,7 +2,10 @@ import {
   checkProgram,
   type AnalysisCollector,
   type AnalysisDiagnostic,
+  type CheckedProgram,
+  type CheckOptions,
   type HoverRecord,
+  type ImportedModuleInfo,
   type ScopeSymbolInfo,
 } from "./check.mts";
 import { OwlError, type Span } from "./errors.mts";
@@ -13,11 +16,12 @@ export interface OwlAnalysisResult {
   readonly diagnostics: ReadonlyArray<AnalysisDiagnostic>;
   readonly hovers: ReadonlyArray<HoverRecord>;
   readonly globals: GlobalEnv;
+  readonly moduleInfo: ImportedModuleInfo;
 }
 
 export interface OwlCompletionItem {
   readonly label: string;
-  readonly kind: "field" | "enumVariant" | "var" | "fn" | "type" | "enum" | "keyword" | "tactic";
+  readonly kind: "field" | "enumVariant" | "var" | "fn" | "type" | "enum" | "law" | "keyword" | "tactic";
   readonly detail: string;
   readonly insertText?: string;
   readonly isSnippet?: boolean;
@@ -30,23 +34,48 @@ function createCollector(): AnalysisCollector {
     diagnostics: [],
     hovers: [],
     defSpans: new Map(),
+    defUris: new Map(),
     recordFieldSpans: new Map(),
+    fieldDefUris: new Map(),
     enumVariantSpans: new Map(),
+    enumVariantDefUris: new Map(),
     completionToken: COMPLETION_TOKEN,
     completionHit: null,
+    moduleCompletionHit: null,
     scopeAtCompletion: [],
   };
 }
 
-export function analyzeHoo(code: string): OwlAnalysisResult {
+export function analyzeHoo(
+  code: string,
+  options?: CheckOptions,
+  docUri?: string,
+): OwlAnalysisResult {
   const collector = createCollector();
+  const emptyChecked: CheckedProgram = {
+    globals: new Map(),
+    enumDefs: new Map(),
+    declOrder: [],
+    laws: [],
+  };
   try {
     const decls = parseProgram(code);
-    const checked = checkProgram(decls, code, collector);
+    const checked = checkProgram(decls, code, collector, options);
+    const moduleInfo: ImportedModuleInfo = {
+      checked,
+      ...(docUri !== undefined ? { uri: docUri } : {}),
+      defSpans: collector.defSpans,
+      defUris: collector.defUris,
+      recordFieldSpans: collector.recordFieldSpans,
+      fieldDefUris: collector.fieldDefUris,
+      enumVariantSpans: collector.enumVariantSpans,
+      enumVariantDefUris: collector.enumVariantDefUris,
+    };
     return {
       diagnostics: collector.diagnostics,
       hovers: collector.hovers,
       globals: checked.globals,
+      moduleInfo,
     };
   } catch (err) {
     if (err instanceof OwlError) {
@@ -57,6 +86,7 @@ export function analyzeHoo(code: string): OwlAnalysisResult {
         ],
         hovers: collector.hovers,
         globals: new Map(),
+        moduleInfo: { checked: emptyChecked },
       };
     }
     throw err;
@@ -132,6 +162,8 @@ const BUILTIN_COMPLETIONS: ReadonlyArray<OwlCompletionItem> = [
   { label: "sym", kind: "tactic", detail: "Symmetry of equality", insertText: "sym($1)", isSnippet: true },
   { label: "trans", kind: "tactic", detail: "Transitivity of equality", insertText: "trans($1, $2)", isSnippet: true },
   { label: "rewrite", kind: "tactic", detail: "Rewrite goal using equality proof", insertText: "rewrite $1 in $2", isSnippet: true },
+  { label: "import", kind: "keyword", detail: "Import declarations from another .hoo module" },
+  { label: "use", kind: "keyword", detail: "Bring injected module declarations into scope" },
   { label: "type", kind: "keyword", detail: "Define a type alias or record type" },
   { label: "enum", kind: "keyword", detail: "Define an algebraic enum type" },
   { label: "fn", kind: "keyword", detail: "Define a verified pure function" },
@@ -140,7 +172,11 @@ const BUILTIN_COMPLETIONS: ReadonlyArray<OwlCompletionItem> = [
   { label: "let", kind: "keyword", detail: "Local binding" },
 ];
 
-export function completeHoo(code: string, innerOffset: number): OwlCompletionItem[] {
+export function completeHoo(
+  code: string,
+  innerOffset: number,
+  options?: CheckOptions,
+): OwlCompletionItem[] {
   const before = code.slice(0, innerOffset);
 
   // 1. Dot completion: `target.` or `target.par`
@@ -157,7 +193,36 @@ export function completeHoo(code: string, innerOffset: number): OwlCompletionIte
       const collector = createCollector();
       try {
         const decls = parseProgram(probed);
-        const checked = checkProgram(decls, probed, collector);
+        const checked = checkProgram(decls, probed, collector, options);
+        if (collector.moduleCompletionHit) {
+          const { mod } = collector.moduleCompletionHit;
+          const modItems: OwlCompletionItem[] = [];
+          for (const expName of mod.checked.declOrder) {
+            if (!expName.startsWith(prefix)) continue;
+            const entry = mod.checked.globals.get(expName);
+            if (!entry) continue;
+            const evalGlobals =
+              entry.tag === "Fn" || entry.tag === "Law"
+                ? (entry.moduleGlobals ?? mod.checked.globals)
+                : mod.checked.globals;
+            if (entry.tag === "TypeAlias") {
+              modItems.push({ label: expName, kind: "type", detail: prettyValue(0, entry.value, []) });
+            } else if (entry.tag === "Enum") {
+              modItems.push({
+                label: expName,
+                kind: "enum",
+                detail: `enum ${expName} { ${entry.variants.map((v) => v.name).join(", ")} }`,
+              });
+            } else if (entry.tag === "Fn") {
+              const fnTy = evalCore([], evalGlobals, entry.fullType);
+              modItems.push({ label: expName, kind: "fn", detail: prettyValue(0, fnTy, []) });
+            } else if (entry.tag === "Law") {
+              const lawTy = evalCore([], evalGlobals, entry.fullType);
+              modItems.push({ label: expName, kind: "law", detail: prettyValue(0, lawTy, []) });
+            }
+          }
+          return modItems;
+        }
         if (collector.completionHit) {
           const { targetType, depth, names } = collector.completionHit;
           if (targetType.tag === "VRecordType") {
@@ -170,8 +235,9 @@ export function completeHoo(code: string, innerOffset: number): OwlCompletionIte
               }));
           }
           if (targetType.tag === "VEnumType") {
-            const enumDef = checked.globals.get(targetType.enumName);
-            if (enumDef?.tag === "Enum") {
+            const gEnum = checked.globals.get(targetType.enumName);
+            const enumDef = gEnum?.tag === "Enum" ? gEnum : checked.enumDefs.get(targetType.enumName);
+            if (enumDef) {
               return enumDef.variants
                 .filter((v) => v.name.startsWith(prefix))
                 .map((v) => {
@@ -214,18 +280,21 @@ export function completeHoo(code: string, innerOffset: number): OwlCompletionIte
   const collector = createCollector();
   try {
     const decls = parseProgram(probed);
-    checkProgram(decls, probed, collector);
+    checkProgram(decls, probed, collector, options);
     scopeSymbols = collector.scopeAtCompletion;
   } catch {
     // Fallback: analyze original code for globals
-    const res = analyzeHoo(code);
+    const res = analyzeHoo(code, options);
     for (const [name, g] of res.globals) {
+      if (name.includes("::")) continue;
       if (g.tag === "Fn") {
         scopeSymbols.push({ name, detail: "fn", kind: "fn" });
       } else if (g.tag === "TypeAlias") {
         scopeSymbols.push({ name, detail: "type", kind: "type" });
       } else if (g.tag === "Enum") {
         scopeSymbols.push({ name, detail: "enum", kind: "enum" });
+      } else if (g.tag === "Law") {
+        scopeSymbols.push({ name, detail: "law", kind: "law" });
       }
     }
   }

@@ -1,19 +1,19 @@
 import type { CoreTerm } from "./ast.mts";
 import type { CheckedProgram } from "./check.mts";
-import type { GlobalEntry, GlobalEnv, GlobalFnDef } from "./nbe.mts";
+import type { GlobalEntry, GlobalEnumDef, GlobalEnv, GlobalFnDef } from "./nbe.mts";
 
-// Runtime proof tokens are tracked in an unexported WeakSet per function so
-// external callers cannot forge proof tokens even with `as any` in TypeScript.
-const issuedProofs = new WeakMap<object, string>();
+// Runtime proof tokens are tracked in an unexported WeakMap keyed by a per-function
+// fresh Symbol so two modules defining functions with the same name cannot forge tokens.
+const issuedProofs = new WeakMap<object, symbol>();
 
-function mintProofToken(fnName: string): object {
-  const token = Object.freeze({ __owlProofFor: fnName });
-  issuedProofs.set(token, fnName);
+function mintProofToken(fnKey: symbol): object {
+  const token = Object.freeze({ __owlProofFor: fnKey.description ?? "fn" });
+  issuedProofs.set(token, fnKey);
   return token;
 }
 
-function isValidProofToken(token: unknown, fnName: string): boolean {
-  return typeof token === "object" && token !== null && issuedProofs.get(token) === fnName;
+function isValidProofToken(token: unknown, fnKey: symbol): boolean {
+  return typeof token === "object" && token !== null && issuedProofs.get(token) === fnKey;
 }
 
 function deepEqual(a: unknown, b: unknown): boolean {
@@ -42,7 +42,12 @@ function isErasedParam(ty: CoreTerm): boolean {
   return ty.tag === "Sort";
 }
 
-function evalRuntime(term: CoreTerm, env: ReadonlyArray<unknown>, globals: GlobalEnv): unknown {
+function evalRuntime(
+  term: CoreTerm,
+  env: ReadonlyArray<unknown>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): unknown {
   switch (term.tag) {
     case "Var":
       return env[env.length - 1 - term.index];
@@ -52,7 +57,7 @@ function evalRuntime(term: CoreTerm, env: ReadonlyArray<unknown>, globals: Globa
         throw new Error(`Runtime error: unknown global '${term.name}'`);
       }
       if (entry.tag === "Fn") {
-        return evalRuntime(entry.body, [], globals);
+        return evalRuntime(entry.body, [], entry.moduleGlobals ?? globals, enumDefs);
       }
       return undefined;
     }
@@ -77,69 +82,70 @@ function evalRuntime(term: CoreTerm, env: ReadonlyArray<unknown>, globals: Globa
     case "Pi":
       return undefined;
     case "Lam":
-      return (arg: unknown) => evalRuntime(term.body, [...env, arg], globals);
+      return (arg: unknown) => evalRuntime(term.body, [...env, arg], globals, enumDefs);
     case "App": {
-      const fnVal = evalRuntime(term.fn, env, globals) as (arg: unknown) => unknown;
-      const argVal = evalRuntime(term.arg, env, globals);
+      const fnVal = evalRuntime(term.fn, env, globals, enumDefs) as (arg: unknown) => unknown;
+      const argVal = evalRuntime(term.arg, env, globals, enumDefs);
       return fnVal(argVal);
     }
     case "Let": {
-      const val = evalRuntime(term.val, env, globals);
-      return evalRuntime(term.body, [...env, val], globals);
+      const val = evalRuntime(term.val, env, globals, enumDefs);
+      return evalRuntime(term.body, [...env, val], globals, enumDefs);
     }
     case "If": {
-      const cond = evalRuntime(term.cond, env, globals) as boolean;
+      const cond = evalRuntime(term.cond, env, globals, enumDefs) as boolean;
       return cond
-        ? evalRuntime(term.thenBranch, env, globals)
-        : evalRuntime(term.elseBranch, env, globals);
+        ? evalRuntime(term.thenBranch, env, globals, enumDefs)
+        : evalRuntime(term.elseBranch, env, globals, enumDefs);
     }
     case "RecordLit": {
       const obj: Record<string, unknown> = {};
       for (const f of term.fields) {
-        obj[f.name] = evalRuntime(f.val, env, globals);
+        obj[f.name] = evalRuntime(f.val, env, globals, enumDefs);
       }
       return obj;
     }
     case "Field": {
-      const target = evalRuntime(term.target, env, globals) as Record<string, unknown>;
+      const target = evalRuntime(term.target, env, globals, enumDefs) as Record<string, unknown>;
       return target[term.field];
     }
     case "EnumVal": {
       const obj: Record<string, unknown> = { tag: term.variant };
       for (const f of term.fields) {
-        obj[f.name] = evalRuntime(f.val, env, globals);
+        obj[f.name] = evalRuntime(f.val, env, globals, enumDefs);
       }
       return obj;
     }
     case "Match": {
-      const scrut = evalRuntime(term.scrutinee, env, globals) as { readonly tag: string } & Record<string, unknown>;
+      const scrut = evalRuntime(term.scrutinee, env, globals, enumDefs) as { readonly tag: string } & Record<string, unknown>;
       const matched = term.cases.find((c) => c.variant === scrut.tag);
       if (!matched) {
         throw new Error(`Runtime error: unmatched enum variant '${scrut.tag}'`);
       }
-      const enumDef = globals.get(term.enumName);
-      const variantDef = enumDef?.tag === "Enum" ? enumDef.variants.find((v) => v.name === scrut.tag) : undefined;
+      const gEnum = globals.get(term.enumName);
+      const enumDef = gEnum?.tag === "Enum" ? gEnum : enumDefs.get(term.enumName);
+      const variantDef = enumDef?.variants.find((v) => v.name === scrut.tag);
       const boundVals: unknown[] = variantDef
         ? variantDef.fields.map((f) => scrut[f.name])
         : [];
-      return evalRuntime(matched.body, [...env, ...boundVals], globals);
+      return evalRuntime(matched.body, [...env, ...boundVals], globals, enumDefs);
     }
     case "Unary": {
-      const val = evalRuntime(term.expr, env, globals);
+      const val = evalRuntime(term.expr, env, globals, enumDefs);
       if (term.op === "!") return !(val as boolean);
       return -(val as bigint);
     }
     case "Bin": {
       if (term.op === "&&") {
-        const l = evalRuntime(term.left, env, globals) as boolean;
-        return l ? (evalRuntime(term.right, env, globals) as boolean) : false;
+        const l = evalRuntime(term.left, env, globals, enumDefs) as boolean;
+        return l ? (evalRuntime(term.right, env, globals, enumDefs) as boolean) : false;
       }
       if (term.op === "||") {
-        const l = evalRuntime(term.left, env, globals) as boolean;
-        return l ? true : (evalRuntime(term.right, env, globals) as boolean);
+        const l = evalRuntime(term.left, env, globals, enumDefs) as boolean;
+        return l ? true : (evalRuntime(term.right, env, globals, enumDefs) as boolean);
       }
-      const l = evalRuntime(term.left, env, globals);
-      const r = evalRuntime(term.right, env, globals);
+      const l = evalRuntime(term.left, env, globals, enumDefs);
+      const r = evalRuntime(term.right, env, globals, enumDefs);
       switch (term.op) {
         case "+":
           return term.domainKind === "String" ? (l as string) + (r as string) : (l as bigint) + (r as bigint);
@@ -166,20 +172,31 @@ function evalRuntime(term: CoreTerm, env: ReadonlyArray<unknown>, globals: Globa
   }
 }
 
-function evalPropPredicate(propTerm: CoreTerm, env: ReadonlyArray<unknown>, globals: GlobalEnv): boolean {
+function evalPropPredicate(
+  propTerm: CoreTerm,
+  env: ReadonlyArray<unknown>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): boolean {
   if (propTerm.tag === "EqType") {
-    const l = evalRuntime(propTerm.left, env, globals);
-    const r = evalRuntime(propTerm.right, env, globals);
+    const l = evalRuntime(propTerm.left, env, globals, enumDefs);
+    const r = evalRuntime(propTerm.right, env, globals, enumDefs);
     return deepEqual(l, r);
   }
-  const res = evalRuntime(propTerm, env, globals);
+  const res = evalRuntime(propTerm, env, globals, enumDefs);
   if (typeof res === "boolean") {
     return res;
   }
   throw new Error(`Runtime proof check is not decidable for predicate of shape '${propTerm.tag}'`);
 }
 
-function buildRuntimeFn(def: GlobalFnDef, globals: GlobalEnv): unknown {
+function buildRuntimeFn(
+  def: GlobalFnDef,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): unknown {
+  const fnGlobals = def.moduleGlobals ?? globals;
+  const fnKey = Symbol(def.name);
   // Identify body inner expression after stripping top-level parameter Lambdas
   let innerBody: CoreTerm = def.body;
   for (let i = 0; i < def.params.length; i++) {
@@ -213,7 +230,7 @@ function buildRuntimeFn(def: GlobalFnDef, globals: GlobalEnv): unknown {
     // Pure data/polymorphic function: TS caller passes only dataArgs (Sort params erased)
     return (...args: unknown[]): unknown => {
       const env = buildFullEnv(args);
-      return evalRuntime(innerBody, env, globals);
+      return evalRuntime(innerBody, env, fnGlobals, enumDefs);
     };
   }
 
@@ -226,7 +243,7 @@ function buildRuntimeFn(def: GlobalFnDef, globals: GlobalEnv): unknown {
       if (isErasedParam(param.ty)) {
         env[i] = undefined;
       } else if (param.isProp) {
-        const ok = evalPropPredicate(param.ty, env.slice(0, i), globals);
+        const ok = evalPropPredicate(param.ty, env.slice(0, i), fnGlobals, enumDefs);
         if (!ok) {
           return null;
         }
@@ -236,20 +253,20 @@ function buildRuntimeFn(def: GlobalFnDef, globals: GlobalEnv): unknown {
         dataIdx += 1;
       }
     }
-    return mintProofToken(def.name);
+    return mintProofToken(fnKey);
   };
 
   const mainFn = (...allArgs: unknown[]): unknown => {
     const dataCount = dataParamIndices.length;
     const dataArgs = allArgs.slice(0, dataCount);
     const prfToken = allArgs[dataCount];
-    if (!isValidProofToken(prfToken, def.name)) {
+    if (!isValidProofToken(prfToken, fnKey)) {
       throw new Error(
         `[Owl Runtime Guard] Invalid or missing proof token for '${def.name}'. Call '${def.name}.check(...)' or '${def.name}.try(...)' first.`,
       );
     }
     const env = buildFullEnv(dataArgs);
-    return evalRuntime(innerBody, env, globals);
+    return evalRuntime(innerBody, env, fnGlobals, enumDefs);
   };
 
   const tryFn = (...dataArgs: unknown[]): unknown => {
@@ -271,7 +288,7 @@ export function compileCheckedProgram(program: CheckedProgram): Record<string, u
     if (!entry) continue;
 
     if (entry.tag === "Fn") {
-      exportsObj[name] = buildRuntimeFn(entry, program.globals);
+      exportsObj[name] = buildRuntimeFn(entry, program.globals, program.enumDefs);
     } else if (entry.tag === "Enum") {
       const enumNamespace: Record<string, unknown> = {};
       for (const variant of entry.variants) {

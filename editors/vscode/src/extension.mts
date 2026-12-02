@@ -17,6 +17,8 @@ let client: LanguageClient | undefined;
 let highlightDisposable: Disposable | undefined;
 
 const DOCUMENT_SELECTOR: Array<{ readonly scheme: string; readonly language: string }> = [
+  { scheme: "file", language: "hoo" },
+  { scheme: "untitled", language: "hoo" },
   { scheme: "file", language: "typescript" },
   { scheme: "file", language: "typescriptreact" },
   { scheme: "untitled", language: "typescript" },
