@@ -5,6 +5,10 @@
   "version": "0.5.2",
   "publisher": "owl-lang",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/owl-programming-language/owl"
+  },
   "engines": {
     "vscode": "^1.91.0"
   },

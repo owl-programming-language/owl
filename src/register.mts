@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadHooModule } from "./module.mts";
 
-const moduleUrl = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "module.mts")).href;
+const selfPath = fileURLToPath(import.meta.url);
+const moduleExt = selfPath.endsWith(".mts") ? ".mts" : ".mjs";
+const moduleUrl = pathToFileURL(path.resolve(path.dirname(selfPath), `module${moduleExt}`)).href;
 
 let registered = false;
 

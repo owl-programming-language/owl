@@ -1,0 +1,68 @@
+{
+  "name": "owl-lang",
+  "version": "0.1.0",
+  "description": "The Owl Programming Language — isomorphic entry package re-exporting @owl-lang/owl and the owl CLI.",
+  "keywords": [
+    "owl",
+    "hoo",
+    "formal-verification",
+    "dependent-types",
+    "cic",
+    "lean4",
+    "typescript",
+    "golang",
+    "guardrails"
+  ],
+  "license": "MIT",
+  "author": "KawOwl <kawowl@outlook.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/owl-programming-language/owl.git",
+    "directory": "packages/owl-lang"
+  },
+  "homepage": "https://github.com/owl-programming-language/owl#readme",
+  "bugs": {
+    "url": "https://github.com/owl-programming-language/owl/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "owl": "./cli.mjs",
+    "owl-lang": "./cli.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    },
+    "./register": {
+      "types": "./register.d.mts",
+      "default": "./register.mjs"
+    },
+    "./lsp": {
+      "types": "./lsp.d.mts",
+      "default": "./lsp.mjs"
+    },
+    "./std/*": "./std/*"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.mts",
+    "register.mjs",
+    "register.d.mts",
+    "lsp.mjs",
+    "lsp.d.mts",
+    "cli.mjs",
+    "std",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@owl-lang/owl": "0.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

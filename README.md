@@ -1,0 +1,115 @@
+# Owl
+
+> **The Owl Programming Language** — inline verified CIC guardrails and proof-erased pellets for TypeScript and Go, with optional Lean 4 cross-verification.
+
+- **Kernel**: Pure TypeScript Full CIC engine (universal polymorphism `Sort(u)`/`max`/`imax`, indexed inductive families & GADTs, strict positivity, structural termination, `Prop` proof irrelevance & erasure, piecewise linear arithmetic counterexample solver).
+- **Zero-Drift Host Integration**: Write `.hoo` modules or embed `hoo(\`...\`)` directly inside TypeScript and `hooInline(\`...\`)` directly inside Go.
+- **Proof-Carrying Runtime Gates**: Erased proofs project into opaque TypeScript `OwlProof` brands and unexported Go `<Fn>Proof` tokens guarded by `.check()` / `Check<Fn>()`.
+- **Lean 4 Backstop**: Export `.hoo` modules and laws to native Lean 4 and verify them independently with `owl verify`.
+
+---
+
+## Install
+
+```bash
+pnpm add @owl-lang/owl
+```
+
+Or use the isomorphic re-export package `owl-lang` (`npx owl-lang ...` works without global install):
+
+```bash
+pnpm add owl-lang
+```
+
+---
+
+## Core Concepts
+
+| Concept | Name | Role |
+| --- | --- | --- |
+| **CLI** | `owl` | `owl init`, `owl check`, `owl cast` (`owl build`), `owl verify` |
+| **Manifest** | `Roost.toml` | Project configuration (`include`, cast targets, Go package override) |
+| **Source** | `.hoo` | Standalone `.hoo` files or inline `hoo(...)` / `hooInline(...)` regions |
+| **Artifact** | `pellet` | Proof-erased artifacts cast from `.hoo` (`.d.hoo.ts`, `*_hoo.gen.go`, `.pellet.json`, `.lean`) |
+
+---
+
+## Quick Start
+
+### 1. Inline Verified Guardrail in TypeScript
+
+```ts
+import { hoo } from "@owl-lang/owl";
+
+const Escrow = hoo(`
+  type Wallet = { available: Nat, escrow: Nat }
+
+  fn settle(w: Wallet, amount: Nat, prf: amount <= w.escrow) -> Wallet {
+    { available: w.available + amount, escrow: w.escrow - amount }
+  }
+
+  law settle_conserves(w: Wallet, amount: Nat, prf: amount <= w.escrow)
+    : (settle(w, amount, prf).available + settle(w, amount, prf).escrow)
+      === (w.available + w.escrow) {
+    by linear
+  }
+`);
+
+const wallet = { available: 100n, escrow: 50n };
+const prf = Escrow.settle.check(wallet, 25n);
+if (prf) {
+  const next = Escrow.settle(wallet, 25n, prf);
+  console.log(next);
+}
+```
+
+### 2. Inline or Standalone Go Guardrails (`hooInline` / `.hoo`)
+
+```go
+var _ = hooInline(`
+  import { ReconcileState } from "./reconcile_policy.hoo"
+
+  type BudgetSplit = { verifyMs: Nat, reserveMs: Nat }
+
+  fn allocateVerifyBudget(
+    remainingMs: Nat,
+    minReserveMs: Nat,
+    prf: minReserveMs <= remainingMs,
+  ) -> BudgetSplit {
+    let maxVerify = remainingMs - minReserveMs;
+    let verify = if maxVerify > 20000n { 20000n } else { maxVerify };
+    { verifyMs: verify, reserveMs: remainingMs - verify }
+  }
+`)
+```
+
+Cast Go pellets with:
+
+```bash
+npx owl cast --go
+```
+
+This generates unexported-field `<Fn>Proof` structs, `Check<Fn>()`, `Try<Fn>()`, checked `math/bits` arithmetic, and runtime precondition re-checks into `*_hoo.gen.go` / `*_inline_hoo.gen.go`.
+
+### 3. CLI Usage & `Roost.toml`
+
+```bash
+npx owl init          # Create Roost.toml
+npx owl check         # Type-check & prove all .hoo and inline TS/Go regions
+npx owl cast          # Cast .d.hoo.ts and .gen.go pellets
+npx owl cast --ir     # Also cast .pellet.json normalized Core IR
+npx owl cast --check  # Verify all generated pellets are up to date (CI)
+npx owl verify        # Cross-verify laws with local Lean 4 toolchain
+```
+
+### 4. Native ESM `.hoo` Imports (Node.js)
+
+```bash
+node --import @owl-lang/owl/register app.mts
+```
+
+---
+
+## License
+
+MIT © 2023–2026 [owl-programming-language](https://github.com/owl-programming-language/owl)

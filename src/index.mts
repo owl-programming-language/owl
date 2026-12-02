@@ -39,9 +39,17 @@ import {
   type OwlModuleMeta,
 } from "./module.mts";
 import { parseProgram } from "./parser.mts";
+import {
+  DEFAULT_ROOST_TOML,
+  loadRoostConfig,
+  parseRoostToml,
+  type LoadedRoost,
+  type RoostConfig,
+} from "./roost.mts";
 import type { HooModule, InferTypes, OwlProof } from "./ts_types.mts";
 
 export {
+  DEFAULT_ROOST_TOML,
   OWL_META,
   OwlError,
   analyzeGoInlineRegions,
@@ -55,6 +63,8 @@ export {
   generateLeanFromHoo,
   getHooGoOutPath,
   loadHooModule,
+  loadRoostConfig,
+  parseRoostToml,
   resolveGoPackageName,
   resolveLeanBin,
   shouldAutoSyncHooGo,
@@ -67,8 +77,10 @@ export {
   type HooToLeanResult,
   type InferTypes,
   type LeanVerifyResult,
+  type LoadedRoost,
   type OwlModuleMeta,
   type OwlProof,
+  type RoostConfig,
 };
 
 export function inspectHoo(code: string, options?: CheckOptions): CheckedProgram {

@@ -1,5 +1,9 @@
 /node_modules
 /dist
 /editors/vscode/dist
+/packages/owl-lang/std
+/packages/owl-lang/README.md
+/packages/owl-lang/LICENSE
 *.vsix
+*.tgz
 .DS_Store

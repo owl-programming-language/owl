@@ -1,0 +1,10 @@
+[roost]
+name = "owl"
+version = "0.1.0"
+include = ["std", "examples"]
+
+[cast]
+dts = true
+go = true
+pellet_ir = false
+lean = false

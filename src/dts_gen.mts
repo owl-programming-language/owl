@@ -12,23 +12,36 @@ import {
   type Value,
 } from "./nbe.mts";
 
-function findRepoIndexImport(hooFilePath: string): string {
+function findOwlTypesImport(hooFilePath: string): string {
   let dir = path.dirname(path.resolve(hooFilePath));
   for (let depth = 0; depth < 12; depth++) {
-    const candidate = path.join(dir, "src", "index.mts");
-    if (fs.existsSync(candidate)) {
-      let rel = path.relative(path.dirname(path.resolve(hooFilePath)), candidate);
-      rel = rel.split(path.sep).join("/");
-      if (!rel.startsWith(".")) {
-        rel = `./${rel}`;
+    const pkgPath = path.join(dir, "package.json");
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+          readonly name?: string;
+          readonly dependencies?: Readonly<Record<string, string>>;
+          readonly devDependencies?: Readonly<Record<string, string>>;
+        };
+        if (pkg.name === "owl-lang") {
+          return "owl-lang";
+        }
+        const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+        if (deps["owl-lang"] && !deps["@owl-lang/owl"]) {
+          return "owl-lang";
+        }
+        if (pkg.name === "@owl-lang/owl" || deps["@owl-lang/owl"]) {
+          return "@owl-lang/owl";
+        }
+      } catch {
+        // ignore malformed package.json and continue walking up
       }
-      return rel;
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  return "owl-prototype";
+  return "@owl-lang/owl";
 }
 
 function resolveEnumByIdOrName(
@@ -293,7 +306,7 @@ function renderEnumTypeAliasDef(
 export function generateHooDts(meta: OwlModuleMeta, hooFilePath: string): string {
   const { checked } = meta;
   const exportedSet = new Set(checked.declOrder);
-  const indexImport = findRepoIndexImport(hooFilePath);
+  const indexImport = findOwlTypesImport(hooFilePath);
 
   // Map every exported Enum by its canonical key and also collect referenced non-exported Enums
   const namedEnumTypes = new Map<string, string>();

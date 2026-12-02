@@ -1,14 +1,63 @@
 {
-  "name": "owl-prototype",
+  "name": "@owl-lang/owl",
   "version": "0.1.0",
-  "private": true,
+  "description": "The Owl Programming Language — inline verified CIC guardrails and proof-erased pellets for TypeScript and Go.",
+  "keywords": [
+    "owl",
+    "hoo",
+    "formal-verification",
+    "dependent-types",
+    "cic",
+    "lean4",
+    "typescript",
+    "golang",
+    "guardrails"
+  ],
+  "license": "MIT",
+  "author": "KawOwl <kawowl@outlook.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/owl-programming-language/owl.git"
+  },
+  "homepage": "https://github.com/owl-programming-language/owl#readme",
+  "bugs": {
+    "url": "https://github.com/owl-programming-language/owl/issues"
+  },
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "owl": "./dist/cli.mjs"
+  },
   "exports": {
-    ".": "./src/index.mts",
-    "./register": "./src/register.mts",
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    },
+    "./register": {
+      "types": "./dist/register.d.mts",
+      "default": "./dist/register.mjs"
+    },
+    "./lsp": {
+      "types": "./dist/lsp/regions.d.mts",
+      "default": "./dist/lsp/regions.mjs"
+    },
+    "./cli": "./dist/cli.mjs",
     "./std/*": "./std/*"
   },
+  "files": [
+    "dist",
+    "std",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
+    "build": "node scripts/build_npm.mts",
+    "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit && tsc -p editors/vscode/tsconfig.json --noEmit",
     "test": "node --test 'test/**/*.test.mts'",
     "hoo:dts": "node scripts/gen_hoo_dts.mts",

@@ -11,7 +11,10 @@
     "verbatimModuleSyntax": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "@owl-lang/owl": ["./src/index.mts"]
+    }
   },
   "include": [
     "src/**/*.mts",
