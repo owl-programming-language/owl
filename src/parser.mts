@@ -732,6 +732,18 @@ class Parser {
           const body = this.parseExpr();
           return { tag: "Rewrite", eqProof, body, span: tok.span };
         }
+        case "injection": {
+          this.advance();
+          this.expect("LParen");
+          const proof = this.parseExpr();
+          let fieldIndex = 0;
+          if (this.match("Comma")) {
+            const idxTok = this.expect("Number");
+            fieldIndex = Number(idxTok.text);
+          }
+          this.expect("RParen");
+          return { tag: "Injection", proof, fieldIndex, span: tok.span };
+        }
         case "let":
           this.advance();
           return this.parseLetRest(false, tok.span);
@@ -785,17 +797,25 @@ class Parser {
     const cases: SurfaceMatchCase[] = [];
     while (!this.is("RBrace") && !this.is("EOF")) {
       const caseTok = this.expect("Keyword", "case");
-      const firstIdent = this.expect("Ident");
       let enumQualifier: string | undefined;
       let qualifierSpan: Span | undefined;
-      let variant = firstIdent.text;
-      let variantSpan = firstIdent.span;
-      if (this.match("Dot")) {
-        enumQualifier = firstIdent.text;
-        qualifierSpan = firstIdent.span;
-        const vTok = this.expect("Ident");
-        variant = vTok.text;
-        variantSpan = vTok.span;
+      let variant: string;
+      let variantSpan: Span;
+      if (this.is("Number") && this.peek().text === "0") {
+        const zeroTok = this.advance();
+        variant = "Zero";
+        variantSpan = zeroTok.span;
+      } else {
+        const firstIdent = this.expect("Ident");
+        variant = firstIdent.text;
+        variantSpan = firstIdent.span;
+        if (this.match("Dot")) {
+          enumQualifier = firstIdent.text;
+          qualifierSpan = firstIdent.span;
+          const vTok = this.expect("Ident");
+          variant = vTok.text;
+          variantSpan = vTok.span;
+        }
       }
       const bindings: string[] = [];
       const bindingSpans: Span[] = [];
@@ -851,17 +871,47 @@ class Parser {
       return { tag: "RecordLit", spread, fields, span: start.span };
     }
 
-    // Record literal or RecordType: { k: expr, ... }
+    // Record literal, RecordType, or Refinement type `{ x: T | P }`
     if (this.is("Ident") && this.peek(1).kind === "Colon") {
-      const fields: SurfaceRecordFieldVal[] = [];
-      while (!this.is("RBrace") && !this.is("EOF")) {
+      const firstField = this.advance();
+      this.expect("Colon");
+      const firstVal = this.parseExpr();
+      if (this.match("Pipe")) {
+        const pred = this.parseExpr();
+        this.expect("RBrace");
+        return {
+          tag: "RecordType",
+          fields: [
+            { name: "value", ty: firstVal, span: firstField.span },
+            {
+              name: "prf",
+              ty:
+                firstField.text === "value"
+                  ? pred
+                  : {
+                      tag: "Let",
+                      name: firstField.text,
+                      nameSpan: firstField.span,
+                      ty: null,
+                      val: { tag: "Var", name: "value", span: firstField.span },
+                      body: pred,
+                      span: pred.span,
+                    },
+              span: pred.span,
+            },
+          ],
+          span: start.span,
+        };
+      }
+      const fields: SurfaceRecordFieldVal[] = [{ name: firstField.text, val: firstVal, span: firstField.span }];
+      while (this.match("Comma")) {
+        if (this.is("RBrace")) {
+          break;
+        }
         const fTok = this.expect("Ident");
         this.expect("Colon");
         const val = this.parseExpr();
         fields.push({ name: fTok.text, val, span: fTok.span });
-        if (!this.match("Comma")) {
-          break;
-        }
       }
       this.expect("RBrace");
       return { tag: "RecordLit", spread: null, fields, span: start.span };

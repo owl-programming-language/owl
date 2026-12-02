@@ -83,7 +83,7 @@
       "patterns": [
         {
           "name": "constant.other.proof.hoo",
-          "match": "\\b(refl|linear|absurd|sym|trans|rewrite)\\b"
+          "match": "\\b(refl|linear|absurd|sym|trans|rewrite|injection)\\b"
         }
       ]
     },

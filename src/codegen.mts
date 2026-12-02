@@ -119,6 +119,9 @@ function evalRuntime(
     case "RecordLit": {
       const obj: Record<string, unknown> = {};
       for (const f of term.fields) {
+        if (f.erased) {
+          continue;
+        }
         obj[f.name] = evalRuntime(f.val, env, globals, enumDefs);
       }
       return obj;
@@ -135,6 +138,21 @@ function evalRuntime(
       return obj;
     }
     case "Match": {
+      if (term.enumName === "Nat") {
+        const n = evalRuntime(term.scrutinee, env, globals, enumDefs) as bigint;
+        if (n === 0n) {
+          const zeroCase = term.cases.find((c) => c.variant === "Zero");
+          if (!zeroCase) {
+            throw new Error("Runtime error: unmatched Nat Zero case");
+          }
+          return evalRuntime(zeroCase.body, env, globals, enumDefs);
+        }
+        const succCase = term.cases.find((c) => c.variant === "Succ");
+        if (!succCase) {
+          throw new Error("Runtime error: unmatched Nat Succ case");
+        }
+        return evalRuntime(succCase.body, [...env, n - 1n], globals, enumDefs);
+      }
       const scrut = evalRuntime(term.scrutinee, env, globals, enumDefs) as { readonly tag: string } & Record<string, unknown>;
       const matched = term.cases.find((c) => c.variant === scrut.tag);
       if (!matched) {

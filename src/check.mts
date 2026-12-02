@@ -12,7 +12,11 @@ import { proveLinear } from "./linear.mts";
 import {
   applyClosure,
   conv,
+  dummyInstantiateRecordFields,
+  evalBin,
   evalCore,
+  extractNatPred,
+  instantiateRecordFields,
   makeNeutralVar,
   prettyValue,
   quote,
@@ -294,9 +298,30 @@ function typeOfType(ctx: CheckCtx, ty: VType): number {
     case "VSort":
       return ty.level + 1;
     case "VPrimType":
-    case "VRecordType":
     case "VEnumType":
       return 1;
+    case "VRecordType": {
+      if (ty.fields.length === 0) return 1;
+      const env = [...ty.env];
+      let nextCtx = ctx;
+      let maxSort = 0;
+      let allProp = true;
+      for (let i = 0; i < ty.fields.length; i++) {
+        const f = ty.fields[i]!;
+        const fVal = evalCore(env, ty.globals, f.ty);
+        const fSort = typeOfType(nextCtx, fVal);
+        if (fSort !== 0) {
+          allProp = false;
+        }
+        if (fSort > maxSort) {
+          maxSort = fSort;
+        }
+        const level = nextCtx.env.length;
+        env.push(makeNeutralVar(level, f.name, fVal));
+        nextCtx = pushLocal(nextCtx, f.name, fVal, fSort === 0);
+      }
+      return allProp ? 0 : maxSort;
+    }
     case "VEqType":
       return 0;
     case "VPi": {
@@ -315,10 +340,13 @@ function typeOfType(ctx: CheckCtx, ty: VType): number {
 function unwrapRecordType(
   ctx: CheckCtx,
   val: VType,
+  targetVal?: Value,
   span?: Span,
-): ReadonlyArray<{ readonly name: string; readonly ty: VType }> {
+): ReadonlyArray<{ readonly name: string; readonly ty: VType; readonly isProp: boolean }> {
   if (val.tag === "VRecordType") {
-    return val.fields;
+    return targetVal !== undefined
+      ? instantiateRecordFields(val, targetVal)
+      : dummyInstantiateRecordFields(val, ctx.env.length);
   }
   throw new OwlError(
     "Type",
@@ -332,36 +360,44 @@ function checkIsType(
   ctx: CheckCtx,
   expr: SurfaceExpr,
 ): { readonly term: CoreTerm; readonly value: VType; readonly sortLevel: number } {
-  if (expr.tag === "RecordLit" && expr.spread === null) {
-    const fields: Array<{ readonly name: string; readonly ty: CoreTerm }> = [];
+  if ((expr.tag === "RecordLit" && expr.spread === null) || expr.tag === "RecordType") {
+    const rawFields =
+      expr.tag === "RecordLit"
+        ? expr.fields.map((f) => ({ name: f.name, tyExpr: f.val, span: f.span }))
+        : expr.fields.map((f) => ({ name: f.name, tyExpr: f.ty, span: f.span }));
+    const fields: Array<{ readonly name: string; readonly ty: CoreTerm; readonly isProp?: boolean }> = [];
     const seen = new Set<string>();
-    for (const f of expr.fields) {
+    let curCtx = ctx;
+    let maxSort = 0;
+    let allProp = rawFields.length > 0;
+    for (const f of rawFields) {
       if (seen.has(f.name)) {
         throw new OwlError("Type", `Duplicate field '${f.name}' in record type`, ctx.source, f.span);
       }
       seen.add(f.name);
-      const res = checkIsType(ctx, f.val);
-      if (res.sortLevel === 0) {
-        throw new OwlError(
-          "Type",
-          `Record field '${f.name}' cannot have Prop type in v0.1`,
-          ctx.source,
-          f.span,
-        );
+      const res = checkIsType(curCtx, f.tyExpr);
+      const fieldIsProp = res.sortLevel === 0;
+      if (!fieldIsProp) {
+        allProp = false;
       }
-      fields.push({ name: f.name, ty: res.term });
+      if (res.sortLevel > maxSort) {
+        maxSort = res.sortLevel;
+      }
+      fields.push({ name: f.name, ty: res.term, ...(fieldIsProp ? { isProp: true } : {}) });
       if (f.span) {
         recordHover(
-          ctx,
+          curCtx,
           f.span,
-          `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, res.value, localNames(ctx))}\n\`\`\``,
+          `\`\`\`owl\n(field) ${f.name}: ${prettyValue(curCtx.env.length, res.value, localNames(curCtx))}\n\`\`\``,
           f.span,
         );
       }
+      curCtx = pushLocal(curCtx, f.name, res.value, fieldIsProp, f.span);
     }
     const term: CoreTerm = { tag: "RecordType", fields };
     const value = evalCore(ctx.env, ctx.globals, term);
-    return { term, value, sortLevel: 1 };
+    const sortLevel = rawFields.length === 0 ? 1 : allProp ? 0 : maxSort;
+    return { term, value, sortLevel };
   }
 
   const res = infer(ctx, expr);
@@ -405,6 +441,12 @@ function isDefinitelyContradictory(eqTy: Value): string | null {
   }
   if (left.tag === "VString" && right.tag === "VString" && left.value !== right.value) {
     return `${JSON.stringify(left.value)} === ${JSON.stringify(right.value)}`;
+  }
+  if (
+    (left.tag === "VNat" && left.value === 0n && extractNatPred(right) !== null) ||
+    (right.tag === "VNat" && right.value === 0n && extractNatPred(left) !== null)
+  ) {
+    return "0n === Succ(...)";
   }
   if (
     left.tag === "VEnumVal" &&
@@ -512,6 +554,13 @@ function collectHypotheses(ctx: CheckCtx): Value[] {
   for (const b of ctx.locals) {
     if (b.isProp) {
       hyps.push(b.ty);
+    } else if (b.level >= 0 && b.ty.tag === "VRecordType" && b.level < ctx.env.length) {
+      const targetVal = ctx.env[b.level]!;
+      for (const f of instantiateRecordFields(b.ty, targetVal)) {
+        if (f.isProp) {
+          hyps.push(f.ty);
+        }
+      }
     }
   }
   return hyps;
@@ -614,6 +663,93 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
       val: valCore,
       body: bodyCore,
     };
+  }
+
+  if (expr.tag === "RecordLit" && expected.tag === "VRecordType") {
+    const prevVals: Value[] = [];
+    const expectedFieldNames = new Set(expected.fields.map((f) => f.name));
+    const overrideMap = new Map<string, { readonly val: SurfaceExpr; readonly span?: Span }>();
+    for (const f of expr.fields) {
+      if (!expectedFieldNames.has(f.name)) {
+        throw new OwlError(
+          "Type",
+          expr.spread !== null
+            ? `Unknown field '${f.name}' in record spread`
+            : `Unexpected field '${f.name}' in record literal`,
+          ctx.source,
+          f.span,
+        );
+      }
+      if (overrideMap.has(f.name)) {
+        throw new OwlError("Type", `Duplicate field '${f.name}' in record literal`, ctx.source, f.span);
+      }
+      overrideMap.set(f.name, { val: f.val, span: f.span });
+    }
+
+    let baseTerm: CoreTerm | null = null;
+    let baseFields: ReadonlyArray<{ readonly name: string; readonly ty: VType; readonly isProp: boolean }> = [];
+    if (expr.spread !== null) {
+      const base = infer(ctx, expr.spread);
+      const baseVal = evalCore(ctx.env, ctx.globals, base.term);
+      baseFields = unwrapRecordType(ctx, base.ty, baseVal, expr.spread.span);
+      baseTerm = base.term;
+    } else if (overrideMap.size !== expected.fields.length) {
+      const missing = expected.fields.filter((f) => !overrideMap.has(f.name)).map((f) => `'${f.name}'`);
+      throw new OwlError(
+        "Type",
+        `Missing field(s) ${missing.join(", ")} in record literal`,
+        ctx.source,
+        expr.span,
+      );
+    }
+
+    const sig = recordSigKey(expected.fields.map((f) => f.name));
+    const fieldDefMap = ctx.collector?.recordFieldSpans.get(sig);
+    const fieldUriMap = ctx.collector?.fieldDefUris.get(sig);
+    const outFields: Array<{ readonly name: string; readonly val: CoreTerm; readonly erased?: boolean }> = [];
+
+    for (let i = 0; i < expected.fields.length; i++) {
+      const ef = expected.fields[i]!;
+      const expFieldTy = evalCore([...expected.env, ...prevVals], expected.globals, ef.ty);
+      const ov = overrideMap.get(ef.name);
+      let fieldCore: CoreTerm;
+      if (ov) {
+        if (ov.span) {
+          recordHover(
+            ctx,
+            ov.span,
+            `\`\`\`owl\n(field) ${ef.name}: ${prettyValue(ctx.env.length, expFieldTy, localNames(ctx))}\n\`\`\``,
+            fieldDefMap?.get(ef.name),
+            fieldUriMap?.get(ef.name),
+          );
+        }
+        fieldCore = check(ctx, ov.val, expFieldTy);
+      } else {
+        const bf = baseFields.find((item) => item.name === ef.name);
+        if (!bf || baseTerm === null) {
+          throw new OwlError("Type", `Missing field '${ef.name}' in record spread`, ctx.source, expr.span);
+        }
+        if (!conv(ctx.env.length, bf.ty, expFieldTy)) {
+          throw new OwlError(
+            "Type",
+            `Type mismatch on field '${ef.name}':\n  Expected: ${prettyValue(ctx.env.length, expFieldTy, localNames(ctx))}\n  Actual:   ${prettyValue(ctx.env.length, bf.ty, localNames(ctx))}`,
+            ctx.source,
+            expr.span,
+          );
+        }
+        fieldCore = { tag: "Field", target: baseTerm, field: ef.name };
+      }
+      const fieldVal = evalCore(ctx.env, ctx.globals, fieldCore);
+      prevVals.push(fieldVal);
+      const isErased = Boolean(ef.isProp) || isPropType(ctx, expFieldTy) || expFieldTy.tag === "VSort";
+      outFields.push({
+        name: ef.name,
+        val: fieldCore,
+        ...(isErased ? { erased: true } : {}),
+      });
+    }
+
+    return { tag: "RecordLit", fields: outFields };
   }
 
   if (expr.tag === "If") {
@@ -1001,8 +1137,10 @@ function mentionsMetaVar(val: Value, metaLevels: ReadonlySet<number>): boolean {
       const dummy = makeNeutralVar(-1, "_", val.domain);
       return mentionsMetaVar(applyClosure(val.codomain, dummy), metaLevels);
     }
-    case "VRecordType":
-      return val.fields.some((f) => mentionsMetaVar(f.ty, metaLevels));
+    case "VRecordType": {
+      const inst = dummyInstantiateRecordFields(val, 0);
+      return inst.some((f) => mentionsMetaVar(f.ty, metaLevels));
+    }
     case "VRecord":
       return Array.from(val.fields.values()).some((v) => mentionsMetaVar(v, metaLevels));
     case "VEnumType":
@@ -1047,8 +1185,10 @@ function mentionsLevelAtOrAbove(val: Value, minLevel: number): boolean {
       return mentionsLevelNeutral(val.neu, minLevel);
     case "VEnumType":
       return val.typeArgs.some((a) => mentionsLevelAtOrAbove(a, minLevel));
-    case "VRecordType":
-      return val.fields.some((f) => mentionsLevelAtOrAbove(f.ty, minLevel));
+    case "VRecordType": {
+      const inst = dummyInstantiateRecordFields(val, -1000);
+      return inst.some((f) => mentionsLevelAtOrAbove(f.ty, minLevel));
+    }
     case "VPi": {
       if (mentionsLevelAtOrAbove(val.domain, minLevel)) return true;
       const dummy = makeNeutralVar(-1, "_", val.domain);
@@ -1110,11 +1250,19 @@ function unifyPattern(
   }
 
   if (pattern.tag === "VRecordType" && actual.tag === "VRecordType") {
-    for (const pf of pattern.fields) {
-      const af = actual.fields.find((f) => f.name === pf.name);
-      if (af) {
-        unifyPattern(metaLevels, solved, pf.ty, af.ty, depth, minForbiddenLevel);
-      }
+    const pEnv = [...pattern.env];
+    const aEnv = [...actual.env];
+    const n = Math.min(pattern.fields.length, actual.fields.length);
+    for (let i = 0; i < n; i++) {
+      const pf = pattern.fields[i]!;
+      const af = actual.fields[i]!;
+      if (pf.name !== af.name) break;
+      const pTy = evalCore(pEnv, pattern.globals, pf.ty);
+      const aTy = evalCore(aEnv, actual.globals, af.ty);
+      unifyPattern(metaLevels, solved, pTy, aTy, depth + i, minForbiddenLevel);
+      const fresh = makeNeutralVar(depth + i, pf.name, aTy);
+      pEnv.push(fresh);
+      aEnv.push(fresh);
     }
     return;
   }
@@ -1646,10 +1794,124 @@ function checkMatch(
   expected: VType | null,
 ): { readonly term: CoreTerm; readonly ty: VType } {
   const scrut = infer(ctx, expr.scrutinee);
+  const scrutBinding = expr.scrutinee.tag === "Var" ? findLocalBinding(ctx, expr.scrutinee.name) : undefined;
+  const inheritedSubtermParam = scrutBinding
+    ? (scrutBinding.subtermOfParam ?? scrutBinding.rootParamIndex)
+    : undefined;
+  const scrutineeLevel =
+    scrut.term.tag === "Var" ? ctx.env.length - 1 - scrut.term.index : -1;
+
+  // Nat induction / recursion match (`case 0n => ...` / `case Zero => ...`, `case Succ(k) => ...`)
+  if (scrut.ty.tag === "VPrimType" && scrut.ty.kind === "Nat") {
+    const coveredNat = new Set<string>();
+    const coreCases: CoreMatchCase[] = [];
+    let inferredBranchTy: VType | null = expected;
+
+    for (const c of expr.cases) {
+      if (c.enumQualifier !== undefined) {
+        throw new OwlError(
+          "Type",
+          `Unexpected enum qualifier '${c.enumQualifier}' when matching on Nat`,
+          ctx.source,
+          c.span,
+        );
+      }
+      if (c.variant !== "Zero" && c.variant !== "Succ") {
+        throw new OwlError(
+          "Type",
+          `Nat match only supports '0n' ('Zero') and 'Succ(k)' cases, got '${c.variant}'`,
+          ctx.source,
+          c.span,
+        );
+      }
+      if (coveredNat.has(c.variant)) {
+        throw new OwlError("Type", `Duplicate match case '${c.variant}' on Nat`, ctx.source, c.span);
+      }
+      coveredNat.add(c.variant);
+
+      let branchCtx = ctx;
+      if (c.variant === "Zero") {
+        if (c.bindings.length !== 0) {
+          throw new OwlError("Type", `Nat 'Zero' case expects 0 bindings, got ${c.bindings.length}`, ctx.source, c.span);
+        }
+        if (c.variantSpan) {
+          recordHover(ctx, c.variantSpan, "```owl\n0n : Nat\n```", c.variantSpan);
+        }
+        if (scrutineeLevel >= 0) {
+          branchCtx = refineCtxAtLevel(branchCtx, scrutineeLevel, { tag: "VNat", value: 0n });
+        }
+      } else {
+        if (c.bindings.length !== 1) {
+          throw new OwlError("Type", `Nat 'Succ' case expects 1 binding (k), got ${c.bindings.length}`, ctx.source, c.span);
+        }
+        const kName = c.bindings[0]!;
+        const kSpan = c.bindingSpans?.[0];
+        if (c.variantSpan) {
+          recordHover(ctx, c.variantSpan, "```owl\nSucc(k: Nat) : Nat\n```", c.variantSpan);
+        }
+        if (kSpan) {
+          recordHover(branchCtx, kSpan, `\`\`\`owl\n(pattern) ${kName}: Nat\n\`\`\``, kSpan);
+        }
+        branchCtx = pushLocal(
+          branchCtx,
+          kName,
+          { tag: "VPrimType", kind: "Nat" },
+          false,
+          kSpan,
+          inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : undefined,
+        );
+        const kVar = branchCtx.env[branchCtx.env.length - 1]!;
+        if (scrutineeLevel >= 0) {
+          const succVal = evalBin("+", "Nat", kVar, { tag: "VNat", value: 1n });
+          branchCtx = refineCtxAtLevel(branchCtx, scrutineeLevel, succVal);
+        }
+      }
+
+      let bodyCore: CoreTerm;
+      if (inferredBranchTy !== null) {
+        const expectedAtParent = quote(ctx.env.length, inferredBranchTy);
+        const refinedExpected = evalCore(branchCtx.env.slice(0, ctx.env.length), ctx.globals, expectedAtParent);
+        bodyCore = check(branchCtx, c.body, refinedExpected);
+      } else {
+        const inf = infer(branchCtx, c.body);
+        bodyCore = inf.term;
+        inferredBranchTy = inf.ty;
+      }
+
+      coreCases.push({
+        variant: c.variant,
+        bindings: c.bindings,
+        body: bodyCore,
+      });
+    }
+
+    const missingNat: string[] = [];
+    if (!coveredNat.has("Zero")) missingNat.push("'0n'");
+    if (!coveredNat.has("Succ")) missingNat.push("'Succ(k)'");
+    if (missingNat.length > 0) {
+      throw new OwlError(
+        "Type",
+        `Non-exhaustive match on 'Nat': missing case(s) ${missingNat.join(", ")}`,
+        ctx.source,
+        expr.span,
+      );
+    }
+
+    return {
+      term: {
+        tag: "Match",
+        enumName: "Nat",
+        scrutinee: scrut.term,
+        cases: coreCases,
+      },
+      ty: inferredBranchTy ?? { tag: "VPrimType", kind: "Unit" },
+    };
+  }
+
   if (scrut.ty.tag !== "VEnumType") {
     throw new OwlError(
       "Type",
-      `'match' scrutinee must be an enum type, got '${prettyValue(ctx.env.length, scrut.ty, localNames(ctx))}'`,
+      `'match' scrutinee must be an enum or Nat type, got '${prettyValue(ctx.env.length, scrut.ty, localNames(ctx))}'`,
       ctx.source,
       expr.scrutinee.span,
     );
@@ -1662,14 +1924,7 @@ function checkMatch(
     throw new OwlError("Type", `Unknown enum '${enumName}'`, ctx.source, expr.scrutinee.span);
   }
 
-  const scrutBinding = expr.scrutinee.tag === "Var" ? findLocalBinding(ctx, expr.scrutinee.name) : undefined;
-  const inheritedSubtermParam = scrutBinding
-    ? (scrutBinding.subtermOfParam ?? scrutBinding.rootParamIndex)
-    : undefined;
   const enumTypeArgs = scrut.ty.typeArgs;
-
-  const scrutineeLevel =
-    scrut.term.tag === "Var" ? ctx.env.length - 1 - scrut.term.index : -1;
 
   const covered = new Set<string>();
   const coreCases: CoreMatchCase[] = [];
@@ -2133,31 +2388,18 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
     }
 
     case "RecordType": {
-      const fields = expr.fields.map((f) => {
-        const tyRes = checkIsType(ctx, f.ty);
-        if (f.span) {
-          recordHover(
-            ctx,
-            f.span,
-            `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, tyRes.value, localNames(ctx))}\n\`\`\``,
-            f.span,
-          );
-        }
-        return {
-          name: f.name,
-          ty: tyRes.term,
-        };
-      });
+      const info = checkIsType(ctx, expr);
       return {
-        term: { tag: "RecordType", fields },
-        ty: { tag: "VSort", level: 1 },
+        term: info.term,
+        ty: { tag: "VSort", level: info.sortLevel },
       };
     }
 
     case "RecordLit": {
       if (expr.spread !== null) {
         const base = infer(ctx, expr.spread);
-        const baseFields = unwrapRecordType(ctx, base.ty, expr.spread.span);
+        const baseVal = evalCore(ctx.env, ctx.globals, base.term);
+        const baseFields = unwrapRecordType(ctx, base.ty, baseVal, expr.spread.span);
         const sig = recordSigKey(baseFields.map((bf) => bf.name));
         const fieldDefMap = ctx.collector?.recordFieldSpans.get(sig);
         const fieldUriMap = ctx.collector?.fieldDefUris.get(sig);
@@ -2183,15 +2425,21 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           }
           overrides.set(f.name, { val: f.val, span: f.span });
         }
-        const finalFields: Array<{ readonly name: string; readonly val: CoreTerm }> = [];
+        const finalFields: Array<{ readonly name: string; readonly val: CoreTerm; readonly erased?: boolean }> = [];
         for (const bf of baseFields) {
           const ov = overrides.get(bf.name);
+          const erased = bf.isProp || bf.ty.tag === "VSort";
           if (ov) {
-            finalFields.push({ name: bf.name, val: check(ctx, ov.val, bf.ty) });
+            finalFields.push({
+              name: bf.name,
+              val: check(ctx, ov.val, bf.ty),
+              ...(erased ? { erased: true } : {}),
+            });
           } else {
             finalFields.push({
               name: bf.name,
               val: { tag: "Field", target: base.term, field: bf.name },
+              ...(erased ? { erased: true } : {}),
             });
           }
         }
@@ -2201,35 +2449,22 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
         };
       }
 
+      if (expr.fields.length > 0) {
+        const firstInf = infer(ctx, expr.fields[0]!.val);
+        if (firstInf.ty.tag === "VSort" && firstInf.ty.level > 0) {
+          const info = checkIsType(ctx, expr);
+          return {
+            term: info.term,
+            ty: { tag: "VSort", level: info.sortLevel },
+          };
+        }
+      }
+
       const inferredFields = expr.fields.map((f) => ({
         name: f.name,
         res: infer(ctx, f.val),
         span: f.span,
       }));
-
-      if (
-        inferredFields.length > 0 &&
-        inferredFields.every((f) => f.res.ty.tag === "VSort" && f.res.ty.level > 0)
-      ) {
-        for (const f of inferredFields) {
-          if (f.span) {
-            const fv = evalCore(ctx.env, ctx.globals, f.res.term);
-            recordHover(
-              ctx,
-              f.span,
-              `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, fv, localNames(ctx))}\n\`\`\``,
-              f.span,
-            );
-          }
-        }
-        return {
-          term: {
-            tag: "RecordType",
-            fields: inferredFields.map((f) => ({ name: f.name, ty: f.res.term })),
-          },
-          ty: { tag: "VSort", level: 1 },
-        };
-      }
 
       const sig = recordSigKey(inferredFields.map((f) => f.name));
       const fieldDefMap = ctx.collector?.recordFieldSpans.get(sig);
@@ -2249,11 +2484,24 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       return {
         term: {
           tag: "RecordLit",
-          fields: inferredFields.map((f) => ({ name: f.name, val: f.res.term })),
+          fields: inferredFields.map((f) => {
+            const erased = isPropType(ctx, f.res.ty) || f.res.ty.tag === "VSort";
+            return {
+              name: f.name,
+              val: f.res.term,
+              ...(erased ? { erased: true } : {}),
+            };
+          }),
         },
         ty: {
           tag: "VRecordType",
-          fields: inferredFields.map((f) => ({ name: f.name, ty: f.res.ty })),
+          env: ctx.env,
+          globals: ctx.globals,
+          fields: inferredFields.map((f, idx) => ({
+            name: f.name,
+            ty: quote(ctx.env.length + idx, f.res.ty),
+            ...(isPropType(ctx, f.res.ty) ? { isProp: true } : {}),
+          })),
         },
       };
     }
@@ -2462,7 +2710,8 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           ty: { tag: "VPrimType", kind: "Unit" },
         };
       }
-      const fields = unwrapRecordType(ctx, targetRes.ty, expr.target.span);
+      const targetVal = evalCore(ctx.env, ctx.globals, targetRes.term);
+      const fields = unwrapRecordType(ctx, targetRes.ty, targetVal, expr.target.span);
       const f = fields.find((item) => item.name === expr.field);
       if (!f) {
         throw new OwlError(
@@ -2629,6 +2878,61 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
         term: { tag: "EqType", ty: tyCore, left: lCore, right: rCore },
         ty: { tag: "VSort", level: 0 },
       };
+    }
+
+    case "Injection": {
+      const p = infer(ctx, expr.proof);
+      if (p.ty.tag !== "VEqType") {
+        throw new OwlError(
+          "Proof",
+          `'injection' requires an equality proof (a === b), got '${prettyValue(ctx.env.length, p.ty, localNames(ctx))}'`,
+          ctx.source,
+          expr.proof.span,
+        );
+      }
+      if (p.ty.ty.tag === "VPrimType" && p.ty.ty.kind === "Nat") {
+        const lPred = extractNatPred(p.ty.left);
+        const rPred = extractNatPred(p.ty.right);
+        if (lPred !== null && rPred !== null && expr.fieldIndex === 0) {
+          return {
+            term: { tag: "Proof", kind: "Injection" },
+            ty: { tag: "VEqType", ty: p.ty.ty, left: lPred, right: rPred },
+          };
+        }
+      }
+      if (
+        p.ty.left.tag === "VEnumVal" &&
+        p.ty.right.tag === "VEnumVal" &&
+        p.ty.left.enumName === p.ty.right.enumName &&
+        p.ty.left.variant === p.ty.right.variant
+      ) {
+        const enumName = p.ty.left.enumName;
+        const variantName = p.ty.left.variant;
+        const gEnum = ctx.globals.get(enumName);
+        const enumDef = gEnum?.tag === "Enum" ? gEnum : ctx.enumDefs.get(enumName);
+        const vDef = enumDef?.variants.find((v) => v.name === variantName);
+        const fieldDef = vDef?.fields[expr.fieldIndex];
+        const lField = p.ty.left.fields[expr.fieldIndex];
+        const rField = p.ty.right.fields[expr.fieldIndex];
+        if (enumDef && fieldDef && lField && rField) {
+          const typeArgs = p.ty.ty.tag === "VEnumType" ? p.ty.ty.typeArgs : [];
+          const fieldEnv = [
+            ...typeArgs.slice(0, enumDef.params.length),
+            ...p.ty.left.fields.slice(0, expr.fieldIndex).map((f) => f.val),
+          ];
+          const fieldTy = evalCore(fieldEnv, ctx.globals, fieldDef.ty);
+          return {
+            term: { tag: "Proof", kind: "Injection" },
+            ty: { tag: "VEqType", ty: fieldTy, left: lField.val, right: rField.val },
+          };
+        }
+      }
+      throw new OwlError(
+        "Proof",
+        `'injection' cannot extract field #${expr.fieldIndex} from equality '${prettyValue(ctx.env.length, p.ty, localNames(ctx))}'`,
+        ctx.source,
+        expr.span,
+      );
     }
 
     case "Refl":
@@ -2960,13 +3264,14 @@ export function checkProgram(
             curCtx = pushLocal(curCtx, p.name, pInfo.value, isProp, p.span);
           }
           const bodyInfo = checkIsType(curCtx, decl.body);
-          if (collector && decl.body.tag === "RecordLit" && decl.body.spread === null) {
+          if (collector && ((decl.body.tag === "RecordLit" && decl.body.spread === null) || decl.body.tag === "RecordType")) {
+            const rawFields = decl.body.tag === "RecordLit" ? decl.body.fields : decl.body.fields;
             const fieldMap = new Map<string, Span>();
-            for (const f of decl.body.fields) {
+            for (const f of rawFields) {
               if (f.span) fieldMap.set(f.name, f.span);
             }
             collector.recordFieldSpans.set(
-              recordSigKey(decl.body.fields.map((f) => f.name)),
+              recordSigKey(rawFields.map((f) => f.name)),
               fieldMap,
             );
           }

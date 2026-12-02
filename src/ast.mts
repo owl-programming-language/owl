@@ -168,6 +168,12 @@ export type SurfaceExpr =
       readonly eqProof: SurfaceExpr;
       readonly body: SurfaceExpr;
       readonly span?: Span;
+    }
+  | {
+      readonly tag: "Injection";
+      readonly proof: SurfaceExpr;
+      readonly fieldIndex: number;
+      readonly span?: Span;
     };
 
 export interface SurfaceImportItem {
@@ -276,11 +282,11 @@ export type CoreTerm =
     }
   | {
       readonly tag: "RecordType";
-      readonly fields: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm }>;
+      readonly fields: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm; readonly isProp?: boolean }>;
     }
   | {
       readonly tag: "RecordLit";
-      readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm }>;
+      readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm; readonly erased?: boolean }>;
     }
   | { readonly tag: "Field"; readonly target: CoreTerm; readonly field: string }
   | {
@@ -317,4 +323,4 @@ export type CoreTerm =
       readonly right: CoreTerm;
     }
   | { readonly tag: "Refl"; readonly ty: CoreTerm; readonly val: CoreTerm }
-  | { readonly tag: "Proof"; readonly kind: "Linear" | "Absurd" | "Sym" | "Trans" | "Rewrite" };
+  | { readonly tag: "Proof"; readonly kind: "Linear" | "Absurd" | "Sym" | "Trans" | "Rewrite" | "Injection" };

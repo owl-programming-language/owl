@@ -1,5 +1,13 @@
 import { OwlError, type Span } from "./errors.mts";
-import { evalCore, prettyCore, prettyValue, projectField, quote, type Value } from "./nbe.mts";
+import {
+  evalCore,
+  instantiateRecordFields,
+  prettyCore,
+  prettyValue,
+  projectField,
+  quote,
+  type Value,
+} from "./nbe.mts";
 
 // Linear expression: sum(coeffs[i] * x_i) + constant
 interface LinExpr {
@@ -426,7 +434,10 @@ function extractGoalObligations(
     }
     if (goal.ty.tag === "VRecordType") {
       const all: GoalObligation[] = [];
-      for (const f of goal.ty.fields) {
+      for (const f of instantiateRecordFields(goal.ty, goal.left)) {
+        if (f.isProp || f.ty.tag === "VEqType") {
+          continue;
+        }
         const fieldGoal: Value = {
           tag: "VEqType",
           ty: f.ty,

@@ -271,15 +271,37 @@ type IsParameterizedDataType<S extends string, GenNames extends string> =
       : StartsWithUpper<LastDotSegment<Trim<Head>>>
     : false;
 
+type IsErasedFieldType<V extends string, GenNames extends string> =
+  IsTypeUniverse<V> extends true ? true : IsProofAnnotation<V, GenNames>;
+
 type ResolveRecordFields<
   Fields extends ReadonlyArray<string>,
   TMap extends Record<string, unknown>,
   Deps extends Record<string, unknown>,
   GenNames extends string = never,
 > = {
-  readonly [Item in Fields[number] as Item extends `${infer K}:${string}` ? Trim<K> : never]:
+  readonly [Item in Fields[number] as Item extends `${infer K}:${infer V}`
+    ? IsErasedFieldType<Trim<V>, GenNames> extends true
+      ? never
+      : Trim<K>
+    : never]:
     Item extends `${string}:${infer V}` ? ResolveType<Trim<V>, TMap, Deps, GenNames> : never;
 };
+
+type ResolveRefinementOrRecord<
+  Inner extends string,
+  TMap extends Record<string, unknown>,
+  Deps extends Record<string, unknown>,
+  GenNames extends string,
+> = Trim<Inner> extends `${string},${string}`
+  ? ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps, GenNames>
+  : Trim<Inner> extends `${string}:${infer Rest}`
+    ? Rest extends `${infer BaseTy}|${infer AfterPipe}`
+      ? AfterPipe extends `|${string}`
+        ? ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps, GenNames>
+        : { readonly value: ResolveType<Trim<BaseTy>, TMap, Deps, GenNames> }
+      : ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps, GenNames>
+    : ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps, GenNames>;
 
 type ResolveArrow<
   S extends string,
@@ -315,7 +337,7 @@ type ResolveType<
   : T extends "Unit" ? void
   : T extends "Prop" | "Type" | `Type(${string})` ? unknown
   : T extends keyof TMap ? TMap[T]
-  : T extends `{${infer Inner}}` ? ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps, GenNames>
+  : T extends `{${infer Inner}}` ? ResolveRefinementOrRecord<Inner, TMap, Deps, GenNames>
   : T extends `${string}->${string}` ? ResolveArrow<T, TMap, Deps, GenNames>
   : IsParameterizedDataType<T, GenNames> extends true ? { readonly tag: string; readonly [k: string]: any }
   : T extends `${infer ModName}.${infer TypeName}` ? LookupDepType<Deps, Trim<ModName>, Trim<TypeName>>
@@ -639,7 +661,7 @@ type ParseDecls<
         ? ParseDecls<
             Rest,
             Deps,
-            TMap & Record<Trim<Name>, ResolveRecordFields<SplitTopCommas<FieldsStr>, TMap, Deps, GenNames>>,
+            TMap & Record<Trim<Name>, ResolveRefinementOrRecord<FieldsStr, TMap, Deps, GenNames>>,
             Exports,
             GenNames
           >

@@ -26,6 +26,7 @@ export type TokenKind =
   | "Comma"
   | "Dot"
   | "Spread"
+  | "Pipe"
   | "Backslash"
   | "LParen"
   | "RParen"
@@ -73,6 +74,7 @@ const KEYWORDS = new Set([
   "sym",
   "trans",
   "rewrite",
+  "injection",
 ]);
 
 function isIdentStart(ch: string): boolean {
@@ -304,6 +306,7 @@ export function tokenize(source: string): Token[] {
       ";": "Semi",
       ",": "Comma",
       ".": "Dot",
+      "|": "Pipe",
       "\\": "Backslash",
       "(": "LParen",
       ")": "RParen",

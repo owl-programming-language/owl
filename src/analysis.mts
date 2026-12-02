@@ -9,7 +9,12 @@ import {
   type ScopeSymbolInfo,
 } from "./check.mts";
 import { OwlError, type Span } from "./errors.mts";
-import { evalCore, prettyValue, type GlobalEnv } from "./nbe.mts";
+import {
+  dummyInstantiateRecordFields,
+  evalCore,
+  prettyValue,
+  type GlobalEnv,
+} from "./nbe.mts";
 import { parseProgram } from "./parser.mts";
 
 export interface OwlAnalysisResult {
@@ -227,7 +232,7 @@ export function completeHoo(
         if (collector.completionHit) {
           const { targetType, depth, names } = collector.completionHit;
           if (targetType.tag === "VRecordType") {
-            return targetType.fields
+            return dummyInstantiateRecordFields(targetType, depth)
               .filter((f) => f.name.startsWith(prefix))
               .map((f) => ({
                 label: f.name,

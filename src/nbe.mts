@@ -132,7 +132,9 @@ export type Value =
     }
   | {
       readonly tag: "VRecordType";
-      readonly fields: ReadonlyArray<{ readonly name: string; readonly ty: VType }>;
+      readonly env: ReadonlyArray<Value>;
+      readonly globals: GlobalEnv;
+      readonly fields: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm; readonly isProp?: boolean }>;
     }
   | { readonly tag: "VRecord"; readonly fields: ReadonlyMap<string, Value> }
   | { readonly tag: "VEnumType"; readonly enumName: string; readonly typeArgs: ReadonlyArray<Value> }
@@ -159,6 +161,140 @@ export function applyClosure(closure: Closure, arg: Value): Value {
   return evalCore([...closure.env, arg], closure.globals, closure.body);
 }
 
+export function evalRecordFieldType(
+  recTy: Extract<Value, { tag: "VRecordType" }>,
+  index: number,
+  prevFieldVals: ReadonlyArray<Value>,
+): VType {
+  return evalCore([...recTy.env, ...prevFieldVals], recTy.globals, recTy.fields[index]!.ty);
+}
+
+function projectFieldWithType(target: Value, field: string, fieldTy: VType | null): Value {
+  if (target.tag === "VRecord") {
+    const v = target.fields.get(field);
+    if (v !== undefined) {
+      return v;
+    }
+    throw new Error(`Missing record field '${field}'`);
+  }
+  if (target.tag === "VNeutral" && target.neu.tag === "NIf") {
+    const thenVal = projectField(evalCore(target.neu.env, target.neu.globals, target.neu.thenBranch), field);
+    const elseVal = projectField(evalCore(target.neu.env, target.neu.globals, target.neu.elseBranch), field);
+    if (conv(0, thenVal, elseVal, true)) {
+      return thenVal;
+    }
+    return {
+      tag: "VNeutral",
+      ty: fieldTy,
+      neu: {
+        tag: "NIf",
+        cond: target.neu.cond,
+        env: target.neu.env,
+        globals: target.neu.globals,
+        thenBranch: { tag: "Field", target: target.neu.thenBranch, field },
+        elseBranch: { tag: "Field", target: target.neu.elseBranch, field },
+      },
+    };
+  }
+  if (target.tag === "VNeutral") {
+    return {
+      tag: "VNeutral",
+      ty: fieldTy,
+      neu: { tag: "NField", target: target.neu, field },
+    };
+  }
+  throw new Error(`Cannot access field '${field}' on ${target.tag}`);
+}
+
+export function instantiateRecordFields(
+  recTy: Extract<Value, { tag: "VRecordType" }>,
+  targetVal: Value,
+): Array<{ readonly name: string; readonly ty: VType; readonly isProp: boolean }> {
+  const result: Array<{ readonly name: string; readonly ty: VType; readonly isProp: boolean }> = [];
+  const prevVals: Value[] = [];
+  for (let i = 0; i < recTy.fields.length; i++) {
+    const f = recTy.fields[i]!;
+    const ty = evalRecordFieldType(recTy, i, prevVals);
+    result.push({ name: f.name, ty, isProp: f.isProp ?? false });
+    prevVals.push(projectFieldWithType(targetVal, f.name, ty));
+  }
+  return result;
+}
+
+export function dummyInstantiateRecordFields(
+  recTy: Extract<Value, { tag: "VRecordType" }>,
+  baseDepth: number,
+): Array<{ readonly name: string; readonly ty: VType; readonly isProp: boolean }> {
+  const result: Array<{ readonly name: string; readonly ty: VType; readonly isProp: boolean }> = [];
+  const prevVals: Value[] = [];
+  for (let i = 0; i < recTy.fields.length; i++) {
+    const f = recTy.fields[i]!;
+    const ty = evalRecordFieldType(recTy, i, prevVals);
+    result.push({ name: f.name, ty, isProp: f.isProp ?? false });
+    prevVals.push(makeNeutralVar(baseDepth + i, f.name, ty));
+  }
+  return result;
+}
+
+export function isKnownPropValue(val: Value): boolean {
+  if (val.tag === "VProof") {
+    return true;
+  }
+  if (val.tag === "VNeutral" && val.ty !== null && val.ty.tag === "VEqType") {
+    return true;
+  }
+  return false;
+}
+
+export function extractNatPred(v: Value): Value | null {
+  if (v.tag === "VNat") {
+    return v.value > 0n ? { tag: "VNat", value: v.value - 1n } : null;
+  }
+  if (v.tag === "VNeutral" && v.neu.tag === "NBin" && v.neu.op === "+" && v.neu.domainKind === "Nat") {
+    if (v.neu.right.tag === "VNat" && v.neu.right.value >= 1n) {
+      return v.neu.right.value === 1n
+        ? v.neu.left
+        : evalBin("+", "Nat", v.neu.left, { tag: "VNat", value: v.neu.right.value - 1n });
+    }
+    if (v.neu.left.tag === "VNat" && v.neu.left.value >= 1n) {
+      return v.neu.left.value === 1n
+        ? v.neu.right
+        : evalBin("+", "Nat", { tag: "VNat", value: v.neu.left.value - 1n }, v.neu.right);
+    }
+  }
+  return null;
+}
+
+export function areDefinitelyDisjoint(left: Value, right: Value): boolean {
+  if (left.tag === "VNat" && right.tag === "VNat") return left.value !== right.value;
+  if ((left.tag === "VNat" && left.value === 0n && extractNatPred(right) !== null) ||
+      (right.tag === "VNat" && right.value === 0n && extractNatPred(left) !== null)) {
+    return true;
+  }
+  if (left.tag === "VInt" && right.tag === "VInt") return left.value !== right.value;
+  if (left.tag === "VBool" && right.tag === "VBool") return left.value !== right.value;
+  if (left.tag === "VString" && right.tag === "VString") return left.value !== right.value;
+  if (left.tag === "VEnumVal" && right.tag === "VEnumVal" && left.enumName === right.enumName) {
+    if (left.variant !== right.variant) {
+      return true;
+    }
+    for (let i = 0; i < left.fields.length && i < right.fields.length; i++) {
+      if (areDefinitelyDisjoint(left.fields[i]!.val, right.fields[i]!.val)) {
+        return true;
+      }
+    }
+  }
+  if (left.tag === "VRecord" && right.tag === "VRecord") {
+    for (const [k, lv] of left.fields) {
+      const rv = right.fields.get(k);
+      if (rv !== undefined && areDefinitelyDisjoint(lv, rv)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function applyVal(fnVal: Value, arg: Value, globals: GlobalEnv): Value {
   if (fnVal.tag === "VLam") {
     return applyClosure(fnVal.body, arg);
@@ -171,7 +307,10 @@ export function applyVal(fnVal: Value, arg: Value, globals: GlobalEnv): Value {
     const recIdx = fnVal.def.recParamIndex ?? -1;
     const decArg = recIdx >= 0 ? nextArgs[recIdx] : undefined;
     const defGlobals = fnVal.def.moduleGlobals ?? fnVal.globals;
-    if (decArg?.tag === "VEnumVal" && fnVal.def.innerBody !== undefined) {
+    const canUnfoldRec =
+      decArg !== undefined &&
+      (decArg.tag === "VEnumVal" || decArg.tag === "VNat" || extractNatPred(decArg) !== null);
+    if (canUnfoldRec && fnVal.def.innerBody !== undefined) {
       return evalCore(nextArgs, defGlobals, fnVal.def.innerBody);
     }
     let neu: Neutral = { tag: "NGlobal", name: fnVal.def.name };
@@ -198,55 +337,23 @@ export function applyVal(fnVal: Value, arg: Value, globals: GlobalEnv): Value {
   throw new Error(`Cannot apply non-function value: ${fnVal.tag}`);
 }
 
+function lookupRecordFieldType(target: Value, field: string): VType | null {
+  if ((target.tag === "VNeutral" || target.tag === "VRecord") && "ty" in target && target.ty?.tag === "VRecordType") {
+    const prevVals: Value[] = [];
+    for (let i = 0; i < target.ty.fields.length; i++) {
+      const f = target.ty.fields[i]!;
+      const ty = evalRecordFieldType(target.ty, i, prevVals);
+      if (f.name === field) {
+        return ty;
+      }
+      prevVals.push(projectFieldWithType(target, f.name, ty));
+    }
+  }
+  return null;
+}
+
 export function projectField(target: Value, field: string): Value {
-  if (target.tag === "VRecord") {
-    const v = target.fields.get(field);
-    if (v !== undefined) {
-      return v;
-    }
-    throw new Error(`Missing record field '${field}'`);
-  }
-  if (target.tag === "VNeutral" && target.neu.tag === "NIf") {
-    const thenVal = projectField(evalCore(target.neu.env, target.neu.globals, target.neu.thenBranch), field);
-    const elseVal = projectField(evalCore(target.neu.env, target.neu.globals, target.neu.elseBranch), field);
-    if (conv(0, thenVal, elseVal, true)) {
-      return thenVal;
-    }
-    let fieldTy: VType | null = null;
-    if (target.ty?.tag === "VRecordType") {
-      const f = target.ty.fields.find((item) => item.name === field);
-      if (f) {
-        fieldTy = f.ty;
-      }
-    }
-    return {
-      tag: "VNeutral",
-      ty: fieldTy,
-      neu: {
-        tag: "NIf",
-        cond: target.neu.cond,
-        env: target.neu.env,
-        globals: target.neu.globals,
-        thenBranch: { tag: "Field", target: target.neu.thenBranch, field },
-        elseBranch: { tag: "Field", target: target.neu.elseBranch, field },
-      },
-    };
-  }
-  if (target.tag === "VNeutral") {
-    let fieldTy: VType | null = null;
-    if (target.ty?.tag === "VRecordType") {
-      const f = target.ty.fields.find((item) => item.name === field);
-      if (f) {
-        fieldTy = f.ty;
-      }
-    }
-    return {
-      tag: "VNeutral",
-      ty: fieldTy,
-      neu: { tag: "NField", target: target.neu, field },
-    };
-  }
-  throw new Error(`Cannot access field '${field}' on ${target.tag}`);
+  return projectFieldWithType(target, field, lookupRecordFieldType(target, field));
 }
 
 function evalUnary(op: "!" | "-", val: Value): Value {
@@ -283,7 +390,7 @@ function evalUnary(op: "!" | "-", val: Value): Value {
   throw new Error(`Invalid unary op '${op}' on ${val.tag}`);
 }
 
-function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, right: Value): Value {
+export function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, right: Value): Value {
   // Concrete Nat
   if (left.tag === "VNat" && right.tag === "VNat") {
     const a = left.value;
@@ -408,32 +515,6 @@ function evalBin(op: CoreBinOpKind, domainKind: DomainKind, left: Value, right: 
     if (right.tag === "VInt" && right.value === 1n) return left;
   }
 
-function areDefinitelyDisjoint(left: Value, right: Value): boolean {
-  if (left.tag === "VNat" && right.tag === "VNat") return left.value !== right.value;
-  if (left.tag === "VInt" && right.tag === "VInt") return left.value !== right.value;
-  if (left.tag === "VBool" && right.tag === "VBool") return left.value !== right.value;
-  if (left.tag === "VString" && right.tag === "VString") return left.value !== right.value;
-  if (left.tag === "VEnumVal" && right.tag === "VEnumVal" && left.enumName === right.enumName) {
-    if (left.variant !== right.variant) {
-      return true;
-    }
-    for (let i = 0; i < left.fields.length && i < right.fields.length; i++) {
-      if (areDefinitelyDisjoint(left.fields[i]!.val, right.fields[i]!.val)) {
-        return true;
-      }
-    }
-  }
-  if (left.tag === "VRecord" && right.tag === "VRecord") {
-    for (const [k, lv] of left.fields) {
-      const rv = right.fields.get(k);
-      if (rv !== undefined && areDefinitelyDisjoint(lv, rv)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
   // Structural equality / inequality on Enums and Records
   if (op === "==" || op === "!=") {
     if (areDefinitelyDisjoint(left, right)) {
@@ -549,7 +630,9 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
     case "RecordType":
       return {
         tag: "VRecordType",
-        fields: term.fields.map((f) => ({ name: f.name, ty: evalCore(env, globals, f.ty) })),
+        env,
+        globals,
+        fields: term.fields,
       };
     case "RecordLit": {
       const map = new Map<string, Value>();
@@ -575,6 +658,43 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
       };
     case "Match": {
       const scrutinee = evalCore(env, globals, term.scrutinee);
+      if (term.enumName === "Nat") {
+        if (scrutinee.tag === "VNat" && scrutinee.value === 0n) {
+          const zeroCase = term.cases.find((c) => c.variant === "Zero");
+          if (!zeroCase) {
+            throw new Error("Non-exhaustive match on Nat (missing Zero)");
+          }
+          return evalCore(env, globals, zeroCase.body);
+        }
+        const pred = extractNatPred(scrutinee);
+        if (pred !== null) {
+          const succCase = term.cases.find((c) => c.variant === "Succ");
+          if (!succCase) {
+            throw new Error("Non-exhaustive match on Nat (missing Succ)");
+          }
+          return evalCore([...env, pred], globals, succCase.body);
+        }
+        if (scrutinee.tag === "VNeutral") {
+          return {
+            tag: "VNeutral",
+            ty: null,
+            neu: {
+              tag: "NMatch",
+              enumName: "Nat",
+              typeArgs: [],
+              scrutinee: scrutinee.neu,
+              globals,
+              cases: term.cases.map((c) => ({
+                variant: c.variant,
+                bindings: c.bindings,
+                env,
+                body: c.body,
+              })),
+            },
+          };
+        }
+        throw new Error(`Cannot match on non-Nat value: ${scrutinee.tag}`);
+      }
       if (scrutinee.tag === "VEnumVal") {
         const matchedCase = term.cases.find((c) => c.variant === scrutinee.variant);
         if (!matchedCase) {
@@ -654,9 +774,11 @@ export function quoteNeutral(depth: number, neu: Neutral): CoreTerm {
         const variantDef = enumDef?.tag === "Enum" ? enumDef.variants.find((v) => v.name === c.variant) : undefined;
         const freshVars: Value[] = c.bindings.map((bName, i) => {
           const fTy =
-            variantDef?.fields[i] && enumDef?.tag === "Enum" && neu.typeArgs.length >= enumDef.params.length
-              ? evalCore(neu.typeArgs, neu.globals, variantDef.fields[i]!.ty)
-              : null;
+            neu.enumName === "Nat"
+              ? ({ tag: "VPrimType", kind: "Nat" } as const)
+              : variantDef?.fields[i] && enumDef?.tag === "Enum" && neu.typeArgs.length >= enumDef.params.length
+                ? evalCore(neu.typeArgs, neu.globals, variantDef.fields[i]!.ty)
+                : null;
           return makeNeutralVar(depth + i, bName, fTy);
         });
         const bodyVal = evalCore([...c.env, ...freshVars], neu.globals, c.body);
@@ -736,11 +858,17 @@ export function quote(depth: number, val: Value): CoreTerm {
       }
       return res;
     }
-    case "VRecordType":
+    case "VRecordType": {
+      const inst = dummyInstantiateRecordFields(val, depth);
       return {
         tag: "RecordType",
-        fields: val.fields.map((f) => ({ name: f.name, ty: quote(depth, f.ty) })),
+        fields: inst.map((f, i) => ({
+          name: f.name,
+          ty: quote(depth + i, f.ty),
+          ...(f.isProp ? { isProp: true } : {}),
+        })),
       };
+    }
     case "VRecord":
       return {
         tag: "RecordLit",
@@ -842,7 +970,7 @@ function convNeutral(depth: number, n1: Neutral, n2: Neutral, strictOnly = false
 }
 
 export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): boolean {
-  if (v1.tag === "VProof" && v2.tag === "VProof") {
+  if (isKnownPropValue(v1) && isKnownPropValue(v2)) {
     return true;
   }
 
@@ -943,11 +1071,20 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
       return false;
     case "VRecordType": {
       if (v2.tag !== "VRecordType" || v1.fields.length !== v2.fields.length) return false;
-      for (const f1 of v1.fields) {
-        const f2 = v2.fields.find((item) => item.name === f1.name);
-        if (!f2 || !conv(depth, f1.ty, f2.ty, strictOnly)) {
+      const env1 = [...v1.env];
+      const env2 = [...v2.env];
+      for (let i = 0; i < v1.fields.length; i++) {
+        const f1 = v1.fields[i]!;
+        const f2 = v2.fields[i]!;
+        if (f1.name !== f2.name) return false;
+        const t1 = evalCore(env1, v1.globals, f1.ty);
+        const t2 = evalCore(env2, v2.globals, f2.ty);
+        if (!conv(depth + i, t1, t2, strictOnly)) {
           return false;
         }
+        const fresh = makeNeutralVar(depth + i, f1.name, t1);
+        env1.push(fresh);
+        env2.push(fresh);
       }
       return true;
     }

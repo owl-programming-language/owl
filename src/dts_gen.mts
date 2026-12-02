@@ -2,7 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CoreTerm } from "./ast.mts";
 import type { OwlModuleMeta } from "./module.mts";
-import { applyClosure, evalCore, makeNeutralVar, type GlobalEnv, type Value } from "./nbe.mts";
+import {
+  applyClosure,
+  dummyInstantiateRecordFields,
+  evalCore,
+  makeNeutralVar,
+  type GlobalEnv,
+  type Value,
+} from "./nbe.mts";
 
 function findRepoIndexImport(hooFilePath: string): string {
   let dir = path.dirname(path.resolve(hooFilePath));
@@ -47,9 +54,13 @@ function renderValueType(
     case "VSort":
       return "unknown";
     case "VRecordType": {
-      if (val.fields.length === 0) return "{}";
-      const parts = val.fields.map(
-        (f) => `readonly ${f.name}: ${renderValueType(f.ty, localTypeNames, exportedSet, globals, enumDefs, depth)}`,
+      const inst = dummyInstantiateRecordFields(val, depth).filter(
+        (f) => !f.isProp && f.ty.tag !== "VEqType" && f.ty.tag !== "VSort",
+      );
+      if (inst.length === 0) return "{}";
+      const parts = inst.map(
+        (f, idx) =>
+          `readonly ${f.name}: ${renderValueType(f.ty, localTypeNames, exportedSet, globals, enumDefs, depth + idx + 1)}`,
       );
       return `{ ${parts.join("; ")} }`;
     }
@@ -122,11 +133,19 @@ function renderCoreType(
     return term.enumName;
   }
   if (term.tag === "RecordType") {
-    if (term.fields.length === 0) return "{}";
-    const parts = term.fields.map(
-      (f) => `readonly ${f.name}: ${renderCoreType(f.ty, env, localTypeNames, exportedSet, globals, enumDefs)}`,
-    );
-    return `{ ${parts.join("; ")} }`;
+    const dataFields: string[] = [];
+    const curEnv = [...env];
+    for (const f of term.fields) {
+      const fVal = evalCore(curEnv, globals, f.ty);
+      if (!f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
+        dataFields.push(
+          `readonly ${f.name}: ${renderCoreType(f.ty, curEnv, localTypeNames, exportedSet, globals, enumDefs)}`,
+        );
+      }
+      curEnv.push(makeNeutralVar(curEnv.length, f.name, fVal));
+    }
+    if (dataFields.length === 0) return "{}";
+    return `{ ${dataFields.join("; ")} }`;
   }
   if (term.tag === "Var") {
     const val = env[env.length - 1 - term.index];
