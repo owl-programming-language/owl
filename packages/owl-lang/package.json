@@ -29,8 +29,8 @@
     "node": ">=20.0.0"
   },
   "bin": {
-    "owl": "./cli.mjs",
-    "owl-lang": "./cli.mjs"
+    "owl": "cli.mjs",
+    "owl-lang": "cli.mjs"
   },
   "exports": {
     ".": {
