@@ -2,6 +2,17 @@
 
 -- Source: reconcile_policy.hoo
 
+set_option linter.unusedVariables false
+
+set_option linter.unusedSimpArgs false
+
+syntax "owl_linear" : tactic
+macro_rules
+  | `(tactic| owl_linear) =>
+    `(tactic| first | omega | rfl | decide | (ext <;> owl_linear) | (split <;> (try dsimp at *) <;> owl_linear))
+
+namespace OwlExport
+
 inductive ReconcileState : Type where
   | Active (retriesLeft : Nat)
   | Completed
@@ -30,13 +41,15 @@ def onVerifiedSuccess (s : ReconcileState) : ReconcileState :=
 theorem failure_strictly_decreases_potential (r : Nat) : ((statePotential (onFailureOrLeaseExpired (ReconcileState.Active r))) < (statePotential (ReconcileState.Active r))) := by
   cases r with
   | zero =>
-    rfl
+    first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | omega | decide)
   | succ _ =>
-    simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *
-    omega
+    try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *
+    owl_linear
 
 theorem exhausted_escalates_to_review : ((onFailureOrLeaseExpired (ReconcileState.Active 0)) = ReconcileState.ReviewRequired) := by
-  rfl
+  first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | omega | decide)
 
 theorem terminal_states_are_absorbing : ((onFailureOrLeaseExpired ReconcileState.ReviewRequired) = ReconcileState.ReviewRequired) := by
-  rfl
+  first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | omega | decide)
+
+end OwlExport

@@ -24,8 +24,11 @@ import {
 import {
   compileHooFileToLean,
   generateLeanFromHoo,
+  resolveLeanBin,
+  verifyLeanCode,
   type GenerateLeanOptions,
   type HooToLeanResult,
+  type LeanVerifyResult,
 } from "./lean_gen.mts";
 import {
   attachOwlMeta,
@@ -53,7 +56,9 @@ export {
   getHooGoOutPath,
   loadHooModule,
   resolveGoPackageName,
+  resolveLeanBin,
   shouldAutoSyncHooGo,
+  verifyLeanCode,
   type GenerateGoOptions,
   type GenerateLeanOptions,
   type GoInlineCompileResult,
@@ -61,6 +66,7 @@ export {
   type HooToGoCompileResult,
   type HooToLeanResult,
   type InferTypes,
+  type LeanVerifyResult,
   type OwlModuleMeta,
   type OwlProof,
 };

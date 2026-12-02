@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { LevelExpr } from "./universe.mts";
 import type {
@@ -22,6 +24,84 @@ export interface GenerateLeanOptions {
 export interface HooToLeanResult {
   readonly outPath: string;
   readonly leanCode: string;
+}
+
+export interface LeanVerifyResult {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly output: string;
+  readonly leanBin: string | null;
+}
+
+let cachedLeanBin: string | null | undefined;
+
+export function resolveLeanBin(): string | null {
+  if (cachedLeanBin !== undefined) {
+    return cachedLeanBin;
+  }
+
+  const elanCandidates = [
+    "elan",
+    path.join(
+      os.homedir(),
+      ".elan",
+      "bin",
+      process.platform === "win32" ? "elan.exe" : "elan",
+    ),
+  ];
+  for (const elanCmd of elanCandidates) {
+    if (elanCmd !== "elan" && !fs.existsSync(elanCmd)) continue;
+    const resolved = spawnSync(elanCmd, ["which", "lean"], { encoding: "utf8" });
+    const binPath = (resolved.stdout ?? "").trim();
+    if (resolved.status === 0 && binPath && fs.existsSync(binPath)) {
+      cachedLeanBin = binPath;
+      return cachedLeanBin;
+    }
+  }
+
+  const pathAttempt = spawnSync("lean", ["--version"], { encoding: "utf8" });
+  if (pathAttempt.status === 0) {
+    cachedLeanBin = "lean";
+    return cachedLeanBin;
+  }
+  const elanBin = path.join(
+    os.homedir(),
+    ".elan",
+    "bin",
+    process.platform === "win32" ? "lean.exe" : "lean",
+  );
+  if (fs.existsSync(elanBin)) {
+    const elanAttempt = spawnSync(elanBin, ["--version"], { encoding: "utf8" });
+    if (elanAttempt.status === 0) {
+      cachedLeanBin = elanBin;
+      return cachedLeanBin;
+    }
+  }
+  cachedLeanBin = null;
+  return null;
+}
+
+export function verifyLeanCode(leanCode: string): LeanVerifyResult {
+  const leanBin = resolveLeanBin();
+  if (!leanBin) {
+    return {
+      ok: false,
+      status: -1,
+      output: "lean binary not found (checked PATH and ~/.elan/bin/lean)",
+      leanBin: null,
+    };
+  }
+  const res = spawnSync(leanBin, ["--stdin"], {
+    input: leanCode,
+    encoding: "utf8",
+  });
+  const output = ((res.stdout ?? "") + (res.stderr ?? "")).trim();
+  return {
+    ok: res.status === 0,
+    status: res.status ?? 1,
+    output,
+    leanBin,
+  };
 }
 
 const LEAN_RESERVED = new Set([
@@ -57,6 +137,10 @@ function leanIdent(name: string): string {
   return LEAN_RESERVED.has(name) ? `${name}_` : name;
 }
 
+function wrapAtom(s: string): string {
+  return /[\s()]/.test(s) && !(s.startsWith("(") && s.endsWith(")")) ? `(${s})` : s;
+}
+
 function renderLevelExpr(lvl: LevelExpr): string {
   switch (lvl.tag) {
     case "Lit":
@@ -87,8 +171,10 @@ function renderSort(level: number, levelExpr?: LevelExpr): string {
 }
 
 interface LeanEmitCtx {
+  readonly enumNames: Set<string>;
   readonly enumCtors: ReadonlySet<string>;
   readonly defNames: string[];
+  readonly boolFnNames: Set<string>;
   readonly recordTypeNames: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly currentInductive?: string;
 }
@@ -124,6 +210,19 @@ function isSimpleBoolPropBin(expr: SurfaceExpr): boolean {
     expr.op === "&&" ||
     expr.op === "||"
   );
+}
+
+function isBoolPropExpr(expr: SurfaceExpr, ctx: LeanEmitCtx): boolean {
+  if (isSimpleBoolPropBin(expr)) return true;
+  if (expr.tag === "BoolLit") return true;
+  if (expr.tag === "UnaryOp" && expr.op === "!") return true;
+  if (expr.tag === "App") {
+    const { head } = unwrapAppChain(expr);
+    if (head.tag === "Var" && ctx.boolFnNames.has(head.name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val"): string {
@@ -174,14 +273,25 @@ function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val")
       return `(let ${leanIdent(expr.name)}${tyPart} := ${renderExpr(expr.val, ctx, "val")}; ${renderExpr(expr.body, ctx, mode)})`;
     }
 
-    case "If":
-      return `(if ${renderExpr(expr.cond, ctx, "prop")} then ${renderExpr(expr.thenBranch, ctx, mode)} else ${renderExpr(expr.elseBranch, ctx, mode)})`;
+    case "If": {
+      const condIsProp =
+        isSimpleBoolPropBin(expr.cond) ||
+        (expr.cond.tag === "UnaryOp" && expr.cond.op === "!" && isSimpleBoolPropBin(expr.cond.expr));
+      const condStr = condIsProp
+        ? renderExpr(expr.cond, ctx, "prop")
+        : `(${renderExpr(expr.cond, ctx, "val")} = true)`;
+      return `(if ${condStr} then ${renderExpr(expr.thenBranch, ctx, mode)} else ${renderExpr(expr.elseBranch, ctx, mode)})`;
+    }
 
     case "UnaryOp":
       if (expr.op === "!") {
-        return mode === "prop"
-          ? `(¬ ${renderExpr(expr.expr, ctx, "prop")})`
-          : `(!${renderExpr(expr.expr, ctx, "val")})`;
+        if (mode === "prop") {
+          if (isSimpleBoolPropBin(expr.expr) || expr.expr.tag === "BoolLit") {
+            return `(¬ ${renderExpr(expr.expr, ctx, "prop")})`;
+          }
+          return `((!${renderExpr(expr.expr, ctx, "val")}) = true)`;
+        }
+        return `(!${renderExpr(expr.expr, ctx, "val")})`;
       }
       return `(-${renderExpr(expr.expr, ctx, "val")})`;
 
@@ -227,17 +337,25 @@ function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val")
     case "App": {
       const { head, args } = unwrapAppChain(expr);
       const renderedHead = renderExpr(head, ctx, "val");
+      let valAppStr: string;
       if (args.length === 1 && args[0]!.tag === "UnitLit") {
-        return renderedHead;
+        valAppStr = renderedHead;
+      } else {
+        const argStrs = args.map((a) => wrapAtom(renderExpr(a, ctx, "val")));
+        valAppStr = `(${renderedHead} ${argStrs.join(" ")})`;
       }
-      const argStrs = args.map((a) => {
-        const s = renderExpr(a, ctx, "val");
-        return /[\s()]/.test(s) && !(s.startsWith("(") && s.endsWith(")")) ? `(${s})` : s;
-      });
-      return `(${renderedHead} ${argStrs.join(" ")})`;
+      if (mode === "prop" && head.tag === "Var" && ctx.boolFnNames.has(head.name)) {
+        return `(${valAppStr} = true)`;
+      }
+      return valAppStr;
     }
 
     case "Field": {
+      const { head, args } = unwrapAppChain(expr.target);
+      if (head.tag === "Var" && ctx.enumNames.has(head.name) && args.length > 0) {
+        const argStrs = args.map((a) => wrapAtom(renderExpr(a, ctx, "type")));
+        return `(@${leanIdent(head.name)}.${leanIdent(expr.field)} ${argStrs.join(" ")})`;
+      }
       const targetStr = renderExpr(expr.target, ctx, "val");
       return `${targetStr}.${leanIdent(expr.field)}`;
     }
@@ -270,7 +388,7 @@ function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val")
     case "Trans":
       return `Eq.trans (${renderExpr(expr.left, ctx, "val")}) (${renderExpr(expr.right, ctx, "val")})`;
     case "Absurd":
-      return `(False.elim (by cases (${renderExpr(expr.proof, ctx, "val")})))`;
+      return `(nomatch ${renderExpr(expr.proof, ctx, "val")})`;
     case "Rewrite":
       return `(by rw [${renderExpr(expr.eqProof, ctx, "val")}]; exact ${renderExpr(expr.body, ctx, "val")})`;
     case "Injection":
@@ -311,17 +429,26 @@ function renderMatchExpr(
 }
 
 function renderLinearTactic(ctx: LeanEmitCtx): string {
-  const simpList = ctx.defNames.length > 0 ? `simp only [${ctx.defNames.join(", ")}] at *; ` : "";
-  return `(by ${simpList}omega)`;
+  const simpList = ctx.defNames.length > 0 ? `try simp only [${ctx.defNames.join(", ")}] at *; ` : "";
+  return `(by ${simpList}owl_linear)`;
 }
 
 function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = "  "): string[] {
   switch (proof.tag) {
     case "Refl":
-      return [`${indent}rfl`];
+      if (ctx.defNames.length > 0) {
+        return [
+          `${indent}first | rfl | ((try simp only [${ctx.defNames.join(", ")}] at *); first | rfl | omega | decide)`,
+        ];
+      }
+      return [`${indent}first | rfl | omega | decide`];
     case "Linear": {
-      const simpList = ctx.defNames.length > 0 ? `${indent}simp only [${ctx.defNames.join(", ")}] at *\n` : "";
-      return [`${simpList}${indent}omega`];
+      const lines: string[] = [];
+      if (ctx.defNames.length > 0) {
+        lines.push(`${indent}try simp only [${ctx.defNames.join(", ")}] at *`);
+      }
+      lines.push(`${indent}owl_linear`);
+      return lines;
     }
     case "Sym":
       return [`${indent}exact Eq.symm (${renderExpr(proof.proof, ctx, "val")})`];
@@ -329,9 +456,23 @@ function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = " 
       return [`${indent}exact Eq.trans (${renderExpr(proof.left, ctx, "val")}) (${renderExpr(proof.right, ctx, "val")})`];
     case "Absurd":
       return [`${indent}nomatch (${renderExpr(proof.proof, ctx, "val")})`];
+    case "Let": {
+      const tyPart = proof.ty ? ` : ${renderExpr(proof.ty, ctx, "type")}` : "";
+      return [
+        `${indent}let ${leanIdent(proof.name)}${tyPart} := ${renderExpr(proof.val, ctx, "val")}`,
+        ...renderTacticProofBody(proof.body, ctx, indent),
+      ];
+    }
     case "Rewrite": {
-      const lines = [`${indent}rw [${renderExpr(proof.eqProof, ctx, "val")}]`];
-      lines.push(...renderTacticProofBody(proof.body, ctx, indent));
+      const lines: string[] = [];
+      if (ctx.defNames.length > 0) {
+        lines.push(`${indent}try simp only [${ctx.defNames.join(", ")}] at *`);
+      }
+      lines.push(`${indent}rw [${renderExpr(proof.eqProof, ctx, "val")}]`);
+      const bodyLines = renderTacticProofBody(proof.body, ctx, `${indent}  `);
+      lines.push(`${indent}all_goals (`);
+      lines.push(...bodyLines);
+      lines.push(`${indent})`);
       return lines;
     }
     case "Match": {
@@ -369,10 +510,7 @@ function renderTypeDecl(decl: Extract<SurfaceDecl, { tag: "TypeDecl" }>, ctx: Le
 
   if (decl.body.tag === "RecordLit" && decl.body.spread === null) {
     const f = decl.body.fields;
-    if (f.length === 1 && f[0]!.val.tag === "BinOp") {
-      // Single-field ordinary record literal
-    }
-    const lines = [`structure ${headerPrefix} where`];
+    const lines = ["@[ext]", `structure ${headerPrefix} where`];
     for (const field of f) {
       lines.push(`  ${leanIdent(field.name)} : ${renderExpr(field.val, ctx, "type")}`);
     }
@@ -387,15 +525,17 @@ function renderTypeDecl(decl: Extract<SurfaceDecl, { tag: "TypeDecl" }>, ctx: Le
     ) {
       const valField = decl.body.fields[0]!;
       const prfField = decl.body.fields[1]!;
+      const prfMode: ExprMode = isBoolPropExpr(prfField.ty, ctx) ? "prop" : "type";
       return [
+        "@[ext]",
         `structure ${headerPrefix} where`,
         `  value : ${renderExpr(valField.ty, ctx, "type")}`,
-        `  prf : ${renderExpr(prfField.ty, ctx, "prop")}`,
+        `  prf : ${renderExpr(prfField.ty, ctx, prfMode)}`,
       ].join("\n");
     }
-    const lines = [`structure ${headerPrefix} where`];
+    const lines = ["@[ext]", `structure ${headerPrefix} where`];
     for (const field of decl.body.fields) {
-      const fieldMode: ExprMode = isSimpleBoolPropBin(field.ty) ? "prop" : "type";
+      const fieldMode: ExprMode = isBoolPropExpr(field.ty, ctx) ? "prop" : "type";
       lines.push(`  ${leanIdent(field.name)} : ${renderExpr(field.ty, ctx, fieldMode)}`);
     }
     return lines.join("\n");
@@ -406,6 +546,8 @@ function renderTypeDecl(decl: Extract<SurfaceDecl, { tag: "TypeDecl" }>, ctx: Le
 
 function renderEnumDecl(decl: Extract<SurfaceDecl, { tag: "EnumDecl" }>, ctx: LeanEmitCtx): string {
   const name = leanIdent(decl.name);
+  ctx.enumNames.add(decl.name);
+  ctx.enumNames.add(name);
   const uSuffix = renderUnivParams(decl.univParams);
   const paramsStr = decl.params.map((p) => renderParamBinder(p, ctx)).join(" ");
   const idxArrow =
@@ -428,10 +570,14 @@ function renderEnumDecl(decl: Extract<SurfaceDecl, { tag: "EnumDecl" }>, ctx: Le
 
 function renderFnDecl(decl: Extract<SurfaceDecl, { tag: "FnDecl" }>, ctx: LeanEmitCtx): string {
   const name = leanIdent(decl.name);
+  if (decl.retType.tag === "PrimType" && decl.retType.kind === "Bool") {
+    ctx.boolFnNames.add(decl.name);
+    ctx.boolFnNames.add(name);
+  }
   const uSuffix = renderUnivParams(decl.univParams);
   const paramsStr = decl.params
     .map((p) => {
-      const pMode: ExprMode = isSimpleBoolPropBin(p.ty) ? "prop" : "type";
+      const pMode: ExprMode = isBoolPropExpr(p.ty, ctx) ? "prop" : "type";
       const pName = leanIdent(p.name);
       const pTy = renderExpr(p.ty, ctx, pMode);
       return p.implicit ? `{${pName} : ${pTy}}` : `(${pName} : ${pTy})`;
@@ -448,7 +594,7 @@ function renderLawDecl(decl: Extract<SurfaceDecl, { tag: "LawDecl" }>, ctx: Lean
   const uSuffix = renderUnivParams(decl.univParams);
   const paramsStr = decl.params
     .map((p) => {
-      const pMode: ExprMode = isSimpleBoolPropBin(p.ty) ? "prop" : "type";
+      const pMode: ExprMode = isBoolPropExpr(p.ty, ctx) ? "prop" : "type";
       const pName = leanIdent(p.name);
       const pTy = renderExpr(p.ty, ctx, pMode);
       return p.implicit ? `{${pName} : ${pTy}}` : `(${pName} : ${pTy})`;
@@ -514,24 +660,45 @@ function renderDeclList(
   return chunks;
 }
 
+function buildLeanHeader(moduleName?: string): string[] {
+  return [
+    "-- Auto-generated by Owl (.hoo -> Lean 4 cross-verifier). DO NOT EDIT.",
+    ...(moduleName ? [`-- Source: ${moduleName}`] : []),
+    "set_option linter.unusedVariables false",
+    "set_option linter.unusedSimpArgs false",
+    [
+      'syntax "owl_linear" : tactic',
+      "macro_rules",
+      "  | `(tactic| owl_linear) =>",
+      "    `(tactic| first | omega | rfl | decide | (ext <;> owl_linear) | (split <;> (try dsimp at *) <;> owl_linear))",
+    ].join("\n"),
+    "namespace OwlExport",
+  ];
+}
+
+function createEmptyLeanCtx(): LeanEmitCtx {
+  return {
+    enumNames: new Set(),
+    enumCtors: new Set(),
+    defNames: [],
+    boolFnNames: new Set(),
+    recordTypeNames: new Map(),
+  };
+}
+
 export function generateLeanFromHoo(
   source: string,
   options?: GenerateLeanOptions,
 ): string {
   const decls = parseProgram(source);
-  const ctx: LeanEmitCtx = {
-    enumCtors: new Set(),
-    defNames: [],
-    recordTypeNames: new Map(),
-  };
-
+  const ctx = createEmptyLeanCtx();
   const chunks = renderDeclList(decls, ctx, options?.importResolver, new Set());
-  const header = [
-    "-- Auto-generated by Owl (.hoo -> Lean 4 cross-verifier). DO NOT EDIT.",
-    ...(options?.moduleName ? [`-- Source: ${options.moduleName}`] : []),
-    "",
-  ];
-  return [...header, ...chunks].join("\n\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+  return (
+    [...buildLeanHeader(options?.moduleName), ...chunks, "end OwlExport"]
+      .join("\n\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trimEnd() + "\n"
+  );
 }
 
 export function compileHooFileToLean(hooFilePath: string): HooToLeanResult {
@@ -547,11 +714,7 @@ export function compileHooFileToLean(hooFilePath: string): HooToLeanResult {
   };
 
   const decls = parseProgram(source);
-  const ctx: LeanEmitCtx = {
-    enumCtors: new Set(),
-    defNames: [],
-    recordTypeNames: new Map(),
-  };
+  const ctx = createEmptyLeanCtx();
 
   const visited = new Set<string>([absPath]);
   const collectRecursive = (list: ReadonlyArray<SurfaceDecl>, curDir: string): string[] => {
@@ -580,12 +743,7 @@ export function compileHooFileToLean(hooFilePath: string): HooToLeanResult {
 
   const chunks = collectRecursive(decls, path.dirname(absPath));
   const leanCode =
-    [
-      "-- Auto-generated by Owl (.hoo -> Lean 4 cross-verifier). DO NOT EDIT.",
-      `-- Source: ${path.basename(absPath)}`,
-      "",
-      ...chunks,
-    ]
+    [...buildLeanHeader(path.basename(absPath)), ...chunks, "end OwlExport"]
       .join("\n\n")
       .replace(/\n{3,}/g, "\n\n")
       .trimEnd() + "\n";
