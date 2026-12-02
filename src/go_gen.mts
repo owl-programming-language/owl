@@ -1,0 +1,2444 @@
+import fs from "node:fs";
+import path from "node:path";
+import { analyzeHoo } from "./analysis.mts";
+import type { CoreMatchCase, CoreTerm } from "./ast.mts";
+import { checkProgram, type CheckOptions, type CheckedProgram, type ImportedModuleInfo } from "./check.mts";
+import { OwlError } from "./errors.mts";
+import { extractHooRegions, type HooRegion } from "./lsp/regions.mts";
+import { loadHooModule, metaToImportedInfo, type OwlModuleMeta } from "./module.mts";
+import {
+  applyClosure,
+  evalCore,
+  makeNeutralVar,
+  prettyCore,
+  type GlobalEntry,
+  type GlobalEnumDef,
+  type GlobalEnumVariant,
+  type GlobalEnv,
+  type GlobalFnDef,
+  type GlobalTypeDef,
+  type Value,
+} from "./nbe.mts";
+import { parseProgram } from "./parser.mts";
+
+const GO_KEYWORDS = new Set([
+  "break",
+  "case",
+  "chan",
+  "const",
+  "continue",
+  "default",
+  "defer",
+  "else",
+  "fallthrough",
+  "for",
+  "func",
+  "go",
+  "goto",
+  "if",
+  "import",
+  "interface",
+  "map",
+  "package",
+  "range",
+  "return",
+  "select",
+  "struct",
+  "switch",
+  "type",
+  "var",
+  "true",
+  "false",
+  "iota",
+  "nil",
+  "any",
+  "bool",
+  "byte",
+  "complex64",
+  "complex128",
+  "error",
+  "float32",
+  "float64",
+  "int",
+  "int8",
+  "int16",
+  "int32",
+  "int64",
+  "rune",
+  "string",
+  "uint",
+  "uint8",
+  "uint16",
+  "uint32",
+  "uint64",
+  "uintptr",
+  "append",
+  "cap",
+  "clear",
+  "close",
+  "complex",
+  "copy",
+  "delete",
+  "imag",
+  "len",
+  "make",
+  "max",
+  "min",
+  "new",
+  "panic",
+  "print",
+  "println",
+  "real",
+  "recover",
+]);
+
+export interface GenerateGoOptions {
+  readonly packageName?: string;
+  readonly sourceName?: string;
+  readonly fileSlug?: string;
+  readonly externalSamePkgNames?: ReadonlySet<string>;
+}
+
+export interface GoInlineCompileResult {
+  readonly goCode: string;
+  readonly outPath: string;
+  readonly packageName: string;
+  readonly regionCount: number;
+  readonly needsInlineStub: boolean;
+  readonly inlineStubCode?: string;
+  readonly inlineStubPath?: string;
+}
+
+export interface HooToGoCompileResult {
+  readonly goCode: string;
+  readonly outPath: string;
+  readonly packageName: string;
+}
+
+function stripGoComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "");
+}
+
+export function extractGoPackageDecl(goSource: string): string | null {
+  const stripped = stripGoComments(goSource);
+  const m = /^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\b/m.exec(stripped);
+  return m?.[1] ?? null;
+}
+
+export function extractHooGoPackageDirective(hooSource: string): string | null {
+  const m = /^\s*\/\/\s*(?:go:package|@go-package)\s+([A-Za-z_][A-Za-z0-9_]*)\b/m.exec(hooSource);
+  return m?.[1] ?? null;
+}
+
+function sanitizeGoPackageIdent(raw: string): string {
+  let clean = raw.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  if (!clean) {
+    clean = "owlgen";
+  }
+  if (/^[0-9]/.test(clean)) {
+    clean = `pkg_${clean}`;
+  }
+  if (GO_KEYWORDS.has(clean)) {
+    clean = `${clean}_pkg`;
+  }
+  return clean;
+}
+
+function sanitizeFileSlug(filePath: string): string {
+  const base = path.basename(filePath).replace(/\.[^.]+$/, "");
+  const clean = base.replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  return clean || "owl";
+}
+
+export function getHooGoOutPath(sourcePath: string): string {
+  const abs = path.resolve(sourcePath);
+  const dir = path.dirname(abs);
+  if (abs.endsWith(".hoo")) {
+    const stem = path.basename(abs, ".hoo");
+    return path.join(dir, `${stem}_hoo.gen.go`);
+  }
+  if (abs.endsWith(".go")) {
+    const stem = path.basename(abs, ".go");
+    return path.join(dir, `${stem}_hoo.gen.go`);
+  }
+  return path.join(dir, `${path.basename(abs)}_hoo.gen.go`);
+}
+
+export function shouldAutoSyncHooGo(hooFilePath: string, hooSource: string): boolean {
+  if (extractHooGoPackageDirective(hooSource) !== null) {
+    return true;
+  }
+  const abs = path.resolve(hooFilePath);
+  const dir = path.dirname(abs);
+  const outPath = getHooGoOutPath(abs);
+  if (fs.existsSync(outPath)) {
+    return true;
+  }
+  try {
+    const entries = fs.readdirSync(dir);
+    return entries.some((name) => name.endsWith(".go"));
+  } catch {
+    return false;
+  }
+}
+
+export function resolveGoPackageName(
+  filePath: string,
+  sourceText?: string,
+  explicitPkg?: string,
+): string {
+  if (explicitPkg && explicitPkg.trim() !== "") {
+    return sanitizeGoPackageIdent(explicitPkg.trim());
+  }
+  const abs = path.resolve(filePath);
+  if (abs.endsWith(".go")) {
+    const src = sourceText ?? (fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "");
+    const pkg = extractGoPackageDecl(src);
+    if (pkg) return pkg;
+    return "main";
+  }
+
+  const hooSrc = sourceText ?? (fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "");
+  const directive = extractHooGoPackageDirective(hooSrc);
+  if (directive) {
+    return sanitizeGoPackageIdent(directive);
+  }
+
+  const dir = path.dirname(abs);
+  try {
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".go") && !f.endsWith("_hoo.gen.go") && f !== "hoo_inline.gen.go")
+      .sort((a, b) => {
+        const aTest = a.endsWith("_test.go") ? 1 : 0;
+        const bTest = b.endsWith("_test.go") ? 1 : 0;
+        return aTest - bTest || a.localeCompare(b);
+      });
+    for (const f of files) {
+      const content = fs.readFileSync(path.join(dir, f), "utf8");
+      const pkg = extractGoPackageDecl(content);
+      if (pkg) return pkg;
+    }
+  } catch {
+    // Ignore directory read errors and fall back to folder name
+  }
+
+  return sanitizeGoPackageIdent(path.basename(dir));
+}
+
+function toGoExportedName(name: string): string {
+  const cleaned = name.replace(/[^A-Za-z0-9_]+/g, "_");
+  if (!cleaned) return "OwlItem";
+  const first = cleaned[0]!;
+  if (first >= "a" && first <= "z") {
+    return first.toUpperCase() + cleaned.slice(1);
+  }
+  if (first >= "A" && first <= "Z") {
+    return cleaned;
+  }
+  return `Owl_${cleaned}`;
+}
+
+function toGoPrivateName(name: string): string {
+  const cleaned = name.replace(/[^A-Za-z0-9_]+/g, "_");
+  if (!cleaned) return "v";
+  const first = cleaned[0]!;
+  if (first >= "A" && first <= "Z") {
+    return first.toLowerCase() + cleaned.slice(1);
+  }
+  if ((first >= "a" && first <= "z") || first === "_") {
+    return cleaned === "_" ? "v" : cleaned;
+  }
+  return `v_${cleaned}`;
+}
+
+function makeFreshLocal(
+  preferred: string,
+  usedNames: Set<string>,
+  reservedGlobals: ReadonlySet<string>,
+): string {
+  let base = toGoPrivateName(preferred);
+  if (GO_KEYWORDS.has(base) || reservedGlobals.has(base) || !/^[a-zA-Z_]/.test(base) || base === "_") {
+    base = `v_${base === "_" ? "arg" : base}`;
+  }
+  let candidate = base;
+  let n = 1;
+  while (usedNames.has(candidate) || reservedGlobals.has(candidate) || GO_KEYWORDS.has(candidate)) {
+    candidate = `${base}_${n}`;
+    n += 1;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+function unwrapLamBody(body: CoreTerm, paramCount: number): CoreTerm {
+  let cur = body;
+  for (let i = 0; i < paramCount; i++) {
+    if (cur.tag === "Lam") {
+      cur = cur.body;
+    }
+  }
+  return cur;
+}
+
+function isBoolTrueEqType(term: CoreTerm): CoreTerm | null {
+  if (
+    term.tag === "EqType" &&
+    term.right.tag === "Lit" &&
+    term.right.lit.tag === "Bool" &&
+    term.right.lit.value === true
+  ) {
+    return term.left;
+  }
+  if (
+    term.tag === "EqType" &&
+    term.left.tag === "Lit" &&
+    term.left.lit.tag === "Bool" &&
+    term.left.lit.value === true
+  ) {
+    return term.right;
+  }
+  return null;
+}
+
+interface CompileScopeSlot {
+  readonly kind: "runtime" | "typeParam" | "erased";
+  readonly goExpr: string;
+  readonly rootLocal?: string;
+  readonly valType: Value;
+}
+
+interface EmitState {
+  readonly fileSlug: string;
+  readonly globals: GlobalEnv;
+  readonly enumDefs: ReadonlyMap<string, GlobalEnumDef>;
+  readonly emittedDecls: ReadonlySet<string>;
+  readonly reservedGlobals: ReadonlySet<string>;
+  readonly usedScopeNames: Set<string>;
+  readonly usedLocals: Set<string>;
+  needsReflect: boolean;
+  needsNatSub: boolean;
+}
+
+function markSlotUsed(slot: CompileScopeSlot | undefined, state: EmitState): void {
+  if (slot?.rootLocal) {
+    state.usedLocals.add(slot.rootLocal);
+  }
+}
+
+function getEnumSortParamIndices(ed: GlobalEnumDef | undefined): number[] {
+  if (!ed) return [];
+  const indices: number[] = [];
+  for (let i = 0; i < ed.params.length; i++) {
+    if (ed.params[i]!.ty.tag === "Sort") {
+      indices.push(i);
+    }
+  }
+  return indices;
+}
+
+function renderValueToGoType(
+  val: Value,
+  localTypeNames: ReadonlyMap<number, string>,
+  knownAliases: ReadonlySet<string>,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  depth = 0,
+): string {
+  switch (val.tag) {
+    case "VPrimType":
+      switch (val.kind) {
+        case "Nat":
+          return "uint64";
+        case "Int":
+          return "int64";
+        case "Bool":
+          return "bool";
+        case "String":
+          return "string";
+        case "Unit":
+          return "struct{}";
+      }
+    case "VSort":
+      return "struct{}";
+    case "VEqType":
+      return "struct{}";
+    case "VRecordType": {
+      const fields: Array<{ readonly name: string; readonly ty: Value }> = [];
+      const evalEnv = [...val.env];
+      for (let i = 0; i < val.fields.length; i++) {
+        const f = val.fields[i]!;
+        const fVal = evalCore(evalEnv, val.globals, f.ty);
+        if (!f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
+          fields.push({ name: f.name, ty: fVal });
+        }
+        evalEnv.push(makeNeutralVar(depth + i, f.name, fVal));
+      }
+      if (fields.length === 0) {
+        return "struct{}";
+      }
+      const fieldStrs = fields.map(
+        (f, idx) =>
+          `${toGoExportedName(f.name)} ${renderValueToGoType(f.ty, localTypeNames, knownAliases, enumDefs, depth + idx + 1)}`,
+      );
+      return `struct { ${fieldStrs.join("; ")} }`;
+    }
+    case "VEnumType": {
+      const ed = enumDefs.get(val.enumName);
+      if (ed && ed.sortLevel === 0) {
+        return "struct{}";
+      }
+      const goName = toGoExportedName(val.enumName);
+      const sortIndices = ed ? getEnumSortParamIndices(ed) : [];
+      const args = sortIndices
+        .filter((idx) => idx < val.typeArgs.length)
+        .map((idx) =>
+          renderValueToGoType(val.typeArgs[idx]!, localTypeNames, knownAliases, enumDefs, depth),
+        );
+      return args.length > 0 ? `${goName}[${args.join(", ")}]` : goName;
+    }
+    case "VPi": {
+      const isPropOrSort = val.domain.tag === "VSort" || val.domain.tag === "VEqType";
+      const fresh = makeNeutralVar(depth, val.name, val.domain);
+      const codVal = applyClosure(val.codomain, fresh);
+      const codGo = renderValueToGoType(codVal, localTypeNames, knownAliases, enumDefs, depth + 1);
+      if (isPropOrSort) {
+        return codGo;
+      }
+      const domGo = renderValueToGoType(val.domain, localTypeNames, knownAliases, enumDefs, depth);
+      return `func(${domGo}) ${codGo}`;
+    }
+    case "VNeutral": {
+      if (val.neu.tag === "NVar") {
+        const mapped = localTypeNames.get(val.neu.level);
+        if (mapped) return mapped;
+      }
+      if (val.neu.tag === "NGlobal" && knownAliases.has(val.neu.name)) {
+        return toGoExportedName(val.neu.name);
+      }
+      return "any";
+    }
+    default:
+      return "any";
+  }
+}
+
+function renderCoreToGoType(
+  term: CoreTerm,
+  env: ReadonlyArray<Value>,
+  localTypeNames: ReadonlyMap<number, string>,
+  knownAliases: ReadonlySet<string>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): string {
+  if (term.tag === "Global") {
+    const entry = globals.get(term.name);
+    if (entry?.tag === "TypeAlias" && knownAliases.has(entry.name)) {
+      return toGoExportedName(entry.name);
+    }
+  }
+  if (term.tag === "App") {
+    const { head, args } = flattenAppSpine(term);
+    if (head.tag === "Global") {
+      const entry = globals.get(head.name);
+      if (entry?.tag === "TypeAlias" && knownAliases.has(entry.name)) {
+        const goName = toGoExportedName(entry.name);
+        const typeArgs = renderAliasAppTypeArgs(
+          entry,
+          args,
+          env,
+          localTypeNames,
+          knownAliases,
+          globals,
+          enumDefs,
+        );
+        return typeArgs.length > 0 ? `${goName}[${typeArgs.join(", ")}]` : goName;
+      }
+    }
+  }
+  if (term.tag === "EnumType") {
+    const ed = enumDefs.get(term.enumName);
+    if (ed && ed.sortLevel === 0) {
+      return "struct{}";
+    }
+    const goName = toGoExportedName(term.enumName);
+    const args = term.typeArgs ?? [];
+    const sortIndices = ed ? getEnumSortParamIndices(ed) : [];
+    const renderedArgs = sortIndices
+      .filter((idx) => idx < args.length)
+      .map((idx) =>
+        renderCoreToGoType(args[idx]!, env, localTypeNames, knownAliases, globals, enumDefs),
+      );
+    return renderedArgs.length > 0 ? `${goName}[${renderedArgs.join(", ")}]` : goName;
+  }
+  if (term.tag === "Var") {
+    const val = env[env.length - 1 - term.index];
+    if (val?.tag === "VNeutral" && val.neu.tag === "NVar") {
+      const mapped = localTypeNames.get(val.neu.level);
+      if (mapped) return mapped;
+    }
+  }
+  const v = evalCore(env, globals, term);
+  return renderValueToGoType(v, localTypeNames, knownAliases, enumDefs, env.length);
+}
+
+function flattenAppSpine(term: CoreTerm): { head: CoreTerm; args: CoreTerm[] } {
+  const args: CoreTerm[] = [];
+  let cur: CoreTerm = term;
+  while (cur.tag === "App") {
+    args.push(cur.arg);
+    cur = cur.fn;
+  }
+  args.reverse();
+  return { head: cur, args };
+}
+
+function renderAliasAppTypeArgs(
+  alias: GlobalTypeDef,
+  args: ReadonlyArray<CoreTerm>,
+  env: ReadonlyArray<Value>,
+  localTypeNames: ReadonlyMap<number, string>,
+  knownAliases: ReadonlySet<string>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): string[] {
+  if (!alias.fullTerm) return [];
+  const sortIndices: number[] = [];
+  let cur: CoreTerm = alias.fullTerm;
+  let i = 0;
+  while (cur.tag === "Lam") {
+    if (cur.domain.tag === "Sort") {
+      sortIndices.push(i);
+    }
+    cur = cur.body;
+    i += 1;
+  }
+  return sortIndices
+    .filter((idx) => idx < args.length)
+    .map((idx) => renderCoreToGoType(args[idx]!, env, localTypeNames, knownAliases, globals, enumDefs));
+}
+
+function isComparableValue(
+  val: Value,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  visited = new Set<string>(),
+): boolean {
+  switch (val.tag) {
+    case "VPrimType":
+      return true;
+    case "VRecordType": {
+      const evalEnv = [...val.env];
+      for (let i = 0; i < val.fields.length; i++) {
+        const f = val.fields[i]!;
+        const fVal = evalCore(evalEnv, val.globals, f.ty);
+        if (!f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
+          if (!isComparableValue(fVal, val.globals, enumDefs, visited)) {
+            return false;
+          }
+        }
+        evalEnv.push(makeNeutralVar(evalEnv.length, f.name, fVal));
+      }
+      return true;
+    }
+    case "VEnumType": {
+      if (visited.has(val.enumName)) return true;
+      const ed = enumDefs.get(val.enumName);
+      if (!ed) return false;
+      const sortIndices = getEnumSortParamIndices(ed);
+      for (const idx of sortIndices) {
+        const ta = val.typeArgs[idx];
+        if (!ta || !isComparableValue(ta, globals, enumDefs, visited)) {
+          return false;
+        }
+      }
+      visited.add(val.enumName);
+      for (const v of ed.variants) {
+        const envSlice = val.typeArgs.slice(0, ed.params.length);
+        for (const f of v.fields) {
+          const fVal = evalCore(envSlice, globals, f.ty);
+          if (!f.implicit && !f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
+            if (!isComparableValue(fVal, globals, enumDefs, visited)) {
+              return false;
+            }
+          }
+          envSlice.push(makeNeutralVar(envSlice.length, f.name, fVal));
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+function inferCoreValue(
+  term: CoreTerm,
+  env: ReadonlyArray<Value>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): Value | null {
+  try {
+    switch (term.tag) {
+      case "Var":
+        return env[env.length - 1 - term.index] ?? null;
+      case "Global": {
+        const g = globals.get(term.name);
+        if (!g) return null;
+        if (g.tag === "Fn") {
+          return evalCore([], g.moduleGlobals ?? globals, g.fullType);
+        }
+        if (g.tag === "TypeAlias") {
+          return g.ty;
+        }
+        return null;
+      }
+      case "Sort":
+      case "PrimType":
+      case "RecordType":
+      case "EnumType":
+      case "EqType":
+        return { tag: "VSort", level: 1 };
+      case "Lit":
+        return { tag: "VPrimType", kind: term.lit.tag };
+      case "If":
+        return inferCoreValue(term.thenBranch, env, globals, enumDefs);
+      case "Let": {
+        const vTy = inferCoreValue(term.val, env, globals, enumDefs) ?? evalCore(env, globals, term.ty);
+        return inferCoreValue(
+          term.body,
+          [...env, makeNeutralVar(env.length, term.name, vTy)],
+          globals,
+          enumDefs,
+        );
+      }
+      case "Unary":
+        return term.op === "!" ? { tag: "VPrimType", kind: "Bool" } : inferCoreValue(term.expr, env, globals, enumDefs);
+      case "Bin":
+        if (term.op === "+" || term.op === "-" || term.op === "*") {
+          return {
+            tag: "VPrimType",
+            kind:
+              term.domainKind === "Nat" || term.domainKind === "Int" || term.domainKind === "String"
+                ? term.domainKind
+                : "Nat",
+          };
+        }
+        return { tag: "VPrimType", kind: "Bool" };
+      case "Field": {
+        const targetTy = inferCoreValue(term.target, env, globals, enumDefs);
+        if (targetTy?.tag === "VRecordType") {
+          const evalEnv = [...targetTy.env];
+          for (let i = 0; i < targetTy.fields.length; i++) {
+            const f = targetTy.fields[i]!;
+            const fVal = evalCore(evalEnv, targetTy.globals, f.ty);
+            if (f.name === term.field) {
+              return fVal;
+            }
+            evalEnv.push(makeNeutralVar(evalEnv.length, f.name, fVal));
+          }
+        }
+        return null;
+      }
+      case "EnumVal":
+        return {
+          tag: "VEnumType",
+          enumName: term.enumName,
+          typeArgs: (term.typeArgs ?? []).map((a) => evalCore(env, globals, a)),
+        };
+      case "Match": {
+        for (const c of term.cases) {
+          if (c.body.tag === "Proof" && c.body.kind === "Absurd") continue;
+          const ed = enumDefs.get(term.enumName);
+          const v = ed?.variants.find((vr) => vr.name === c.variant);
+          const ext = [...env];
+          if (term.enumName === "Nat" && c.variant === "Succ") {
+            ext.push(makeNeutralVar(ext.length, c.bindings[0] ?? "k", { tag: "VPrimType", kind: "Nat" }));
+          } else if (v) {
+            const taVals = (term.typeArgs ?? []).map((a) => evalCore(env, globals, a));
+            const fEnv = ed ? taVals.slice(0, ed.params.length) : [];
+            for (const f of v.fields) {
+              const ft = evalCore(fEnv, globals, f.ty);
+              const fresh = makeNeutralVar(ext.length, f.name, ft);
+              fEnv.push(fresh);
+              ext.push(fresh);
+            }
+          }
+          const res = inferCoreValue(c.body, ext, globals, enumDefs);
+          if (res) return res;
+        }
+        return null;
+      }
+      case "App": {
+        const { head, args } = flattenAppSpine(term);
+        if (head.tag === "Global") {
+          const g = globals.get(head.name);
+          if (g?.tag === "Fn") {
+            const fnGlobals = g.moduleGlobals ?? globals;
+            const pEnv: Value[] = [];
+            for (let i = 0; i < g.params.length && i < args.length; i++) {
+              const p = g.params[i]!;
+              if (p.ty.tag === "Sort") {
+                pEnv.push(evalCore(env, globals, args[i]!));
+              } else {
+                const pTy = evalCore(pEnv, fnGlobals, p.ty);
+                pEnv.push(makeNeutralVar(i, p.name, pTy));
+              }
+            }
+            if (args.length === g.params.length) {
+              return evalCore(pEnv, fnGlobals, g.retType);
+            }
+          }
+        }
+        return null;
+      }
+      case "RecordLit":
+        return null;
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function resolveRecordTargetAlias(
+  expectedType: CoreTerm | undefined,
+  env: ReadonlyArray<CompileScopeSlot>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  localTypeNames: ReadonlyMap<number, string>,
+  knownAliases: ReadonlySet<string>,
+): { readonly structExpr: string; readonly recordType: CoreTerm | null; readonly valueType: Value | null } | null {
+  if (!expectedType) return null;
+  const valEnv = env.map((s) => s.valType);
+  if (expectedType.tag === "Global") {
+    const entry = globals.get(expectedType.name);
+    if (entry?.tag === "TypeAlias" && knownAliases.has(entry.name) && entry.value.tag === "VRecordType") {
+      return {
+        structExpr: toGoExportedName(entry.name),
+        recordType: entry.fullTerm ?? null,
+        valueType: entry.value,
+      };
+    }
+  }
+  if (expectedType.tag === "App") {
+    const { head, args } = flattenAppSpine(expectedType);
+    if (head.tag === "Global") {
+      const entry = globals.get(head.name);
+      if (entry?.tag === "TypeAlias" && knownAliases.has(entry.name) && entry.fullTerm) {
+        const goName = toGoExportedName(entry.name);
+        const typeArgs = renderAliasAppTypeArgs(
+          entry,
+          args,
+          valEnv,
+          localTypeNames,
+          knownAliases,
+          globals,
+          enumDefs,
+        );
+        const structExpr = typeArgs.length > 0 ? `${goName}[${typeArgs.join(", ")}]` : goName;
+        const appliedVal = evalCore(valEnv, globals, expectedType);
+        return {
+          structExpr,
+          recordType: null,
+          valueType: appliedVal,
+        };
+      }
+    }
+  }
+  const ev = evalCore(valEnv, globals, expectedType);
+  if (ev.tag === "VRecordType") {
+    return {
+      structExpr: renderValueToGoType(ev, localTypeNames, knownAliases, enumDefs, env.length),
+      recordType: null,
+      valueType: ev,
+    };
+  }
+  return null;
+}
+
+function getRecordFieldExpectedTypes(
+  valType: Value | null,
+): ReadonlyMap<string, { readonly value: Value; readonly env: Value[] }> {
+  const out = new Map<string, { readonly value: Value; readonly env: Value[] }>();
+  if (!valType || valType.tag !== "VRecordType") {
+    return out;
+  }
+  const evalEnv = [...valType.env];
+  for (let i = 0; i < valType.fields.length; i++) {
+    const f = valType.fields[i]!;
+    const fVal = evalCore(evalEnv, valType.globals, f.ty);
+    out.set(f.name, { value: fVal, env: [...evalEnv] });
+    evalEnv.push(makeNeutralVar(evalEnv.length, f.name, fVal));
+  }
+  return out;
+}
+
+function compileExpr(
+  term: CoreTerm,
+  env: ReadonlyArray<CompileScopeSlot>,
+  state: EmitState,
+  localTypeNames: ReadonlyMap<number, string>,
+  expectedType?: CoreTerm,
+  expectedGoType?: string,
+): string {
+  const valEnv = env.map((s) => s.valType);
+
+  switch (term.tag) {
+    case "Var": {
+      const idx = env.length - 1 - term.index;
+      const slot = env[idx];
+      if (!slot || slot.kind === "erased") {
+        return "struct{}{}";
+      }
+      markSlotUsed(slot, state);
+      return slot.goExpr;
+    }
+
+    case "Global": {
+      const entry = state.globals.get(term.name);
+      if (entry?.tag === "Fn") {
+        const canonical = entry.name;
+        const hasProps = entry.params.some((p) => p.isProp);
+        const goName = hasProps ? `_owl_${toGoPrivateName(canonical)}` : toGoExportedName(canonical);
+        return goName;
+      }
+      return "struct{}{}";
+    }
+
+    case "Sort":
+    case "PrimType":
+    case "Pi":
+    case "RecordType":
+    case "EnumType":
+    case "EqType":
+    case "Refl":
+      return "struct{}{}";
+
+    case "Proof":
+      if (term.kind === "Absurd") {
+        const retTy =
+          expectedGoType ??
+          (expectedType
+            ? renderCoreToGoType(
+                expectedType,
+                valEnv,
+                localTypeNames,
+                state.emittedDecls,
+                state.globals,
+                state.enumDefs,
+              )
+            : "any");
+        return `func() ${retTy} { panic("unreachable absurd branch") }()`;
+      }
+      return "struct{}{}";
+
+    case "Lit":
+      switch (term.lit.tag) {
+        case "Nat":
+          return `uint64(${term.lit.value.toString()})`;
+        case "Int":
+          return `int64(${term.lit.value.toString()})`;
+        case "Bool":
+          return term.lit.value ? "true" : "false";
+        case "String":
+          return JSON.stringify(term.lit.value);
+        case "Unit":
+          return "struct{}{}";
+      }
+
+    case "Unary": {
+      const inner = compileExpr(term.expr, env, state, localTypeNames);
+      return term.op === "!" ? `!(${inner})` : `-(${inner})`;
+    }
+
+    case "Bin": {
+      const l = compileExpr(term.left, env, state, localTypeNames);
+      const r = compileExpr(term.right, env, state, localTypeNames);
+      switch (term.op) {
+        case "+":
+        case "*":
+        case "<":
+        case "<=":
+        case ">":
+        case ">=":
+        case "&&":
+        case "||":
+          return `(${l} ${term.op} ${r})`;
+        case "-":
+          if (term.domainKind === "Nat") {
+            state.needsNatSub = true;
+            return `_owlNatSub_${state.fileSlug}(${l}, ${r})`;
+          }
+          return `(${l} - ${r})`;
+        case "==":
+        case "!=": {
+          const lVal = inferCoreValue(term.left, valEnv, state.globals, state.enumDefs);
+          const comparable = lVal !== null && isComparableValue(lVal, state.globals, state.enumDefs);
+          if (comparable) {
+            return `(${l} ${term.op} ${r})`;
+          }
+          state.needsReflect = true;
+          const eq = `reflect.DeepEqual(${l}, ${r})`;
+          return term.op === "==" ? eq : `!(${eq})`;
+        }
+      }
+    }
+
+    case "Field": {
+      const target = compileExpr(term.target, env, state, localTypeNames);
+      return `${target}.${toGoExportedName(term.field)}`;
+    }
+
+    case "RecordLit": {
+      const resolvedAlias = resolveRecordTargetAlias(
+        expectedType,
+        env,
+        state.globals,
+        state.enumDefs,
+        localTypeNames,
+        state.emittedDecls,
+      );
+      const fieldExpected = getRecordFieldExpectedTypes(resolvedAlias?.valueType ?? null);
+      const activeFields = term.fields.filter((f) => !f.erased);
+      if (activeFields.length === 0) {
+        return resolvedAlias?.structExpr ? `${resolvedAlias.structExpr}{}` : "struct{}{}";
+      }
+
+      const structHeader =
+        resolvedAlias?.structExpr ??
+        (() => {
+          const defs = activeFields.map((f) => {
+            const fVal = inferCoreValue(f.val, valEnv, state.globals, state.enumDefs);
+            const fGo = fVal
+              ? renderValueToGoType(fVal, localTypeNames, state.emittedDecls, state.enumDefs, env.length)
+              : "any";
+            return `${toGoExportedName(f.name)} ${fGo}`;
+          });
+          return `struct { ${defs.join("; ")} }`;
+        })();
+
+      const inits = activeFields.map((f) => {
+        const fInfo = fieldExpected.get(f.name);
+        const fExpectedGo = fInfo
+          ? renderValueToGoType(
+              fInfo.value,
+              localTypeNames,
+              state.emittedDecls,
+              state.enumDefs,
+              env.length,
+            )
+          : undefined;
+        const valExpr = compileExpr(
+          f.val,
+          env,
+          state,
+          localTypeNames,
+          undefined,
+          fExpectedGo,
+        );
+        return `${toGoExportedName(f.name)}: ${valExpr}`;
+      });
+      return `${structHeader}{${inits.join(", ")}}`;
+    }
+
+    case "EnumVal": {
+      const ed = state.enumDefs.get(term.enumName);
+      if (ed && ed.sortLevel === 0) {
+        return "struct{}{}";
+      }
+      const goStruct = `${toGoExportedName(term.enumName)}${toGoExportedName(term.variant)}`;
+      const sortIndices = getEnumSortParamIndices(ed);
+      const rawTypeArgs = term.typeArgs ?? [];
+      const renderedTps = sortIndices
+        .filter((idx) => idx < rawTypeArgs.length)
+        .map((idx) =>
+          renderCoreToGoType(
+            rawTypeArgs[idx]!,
+            valEnv,
+            localTypeNames,
+            state.emittedDecls,
+            state.globals,
+            state.enumDefs,
+          ),
+        );
+      const tpClause = renderedTps.length > 0 ? `[${renderedTps.join(", ")}]` : "";
+      const activeFields = term.fields.filter((f) => !f.erased);
+      const inits = activeFields.map((f) => {
+        const valExpr = compileExpr(f.val, env, state, localTypeNames);
+        return `${toGoExportedName(f.name)}: ${valExpr}`;
+      });
+      return `${goStruct}${tpClause}{${inits.join(", ")}}`;
+    }
+
+    case "App": {
+      const { head, args } = flattenAppSpine(term);
+      // Direct optimization for elaborated enum constructors: Lam(..., EnumVal(...)) applied to args
+      if (head.tag === "Lam") {
+        let cur: CoreTerm = head;
+        const lamParams: string[] = [];
+        let validLam = true;
+        while (lamParams.length < args.length) {
+          if (cur.tag !== "Lam") {
+            validLam = false;
+            break;
+          }
+          lamParams.push(cur.name);
+          cur = cur.body;
+        }
+        if (validLam && cur.tag === "EnumVal") {
+          const extEnv: CompileScopeSlot[] = [...env];
+          for (let i = 0; i < args.length; i++) {
+            const argCore = args[i]!;
+            const argTy = inferCoreValue(argCore, valEnv, state.globals, state.enumDefs) ?? {
+              tag: "VSort",
+              level: 1,
+            };
+            const isErased =
+              argCore.tag === "Sort" ||
+              argCore.tag === "EqType" ||
+              argCore.tag === "Refl" ||
+              argCore.tag === "Proof" ||
+              argTy.tag === "VSort" ||
+              argTy.tag === "VEqType";
+            if (isErased) {
+              extEnv.push({
+                kind: "erased",
+                goExpr: "struct{}{}",
+                valType: argTy,
+              });
+            } else {
+              const argGo = compileExpr(argCore, env, state, localTypeNames);
+              extEnv.push({
+                kind: "runtime",
+                goExpr: argGo,
+                valType: argTy,
+              });
+            }
+          }
+          return compileExpr(cur, extEnv, state, localTypeNames, expectedType, expectedGoType);
+        }
+      }
+      if (head.tag === "Global") {
+        const entry = state.globals.get(head.name);
+        if (entry?.tag === "Fn") {
+          const fnGlobals = entry.moduleGlobals ?? state.globals;
+          const hasProps = entry.params.some((p) => p.isProp);
+          const calleeGoName = hasProps
+            ? `_owl_${toGoPrivateName(entry.name)}`
+            : toGoExportedName(entry.name);
+          const sortArgs: string[] = [];
+          const dataArgs: string[] = [];
+          const pEnv: Value[] = [];
+          for (let i = 0; i < entry.params.length && i < args.length; i++) {
+            const p = entry.params[i]!;
+            const argCore = args[i]!;
+            if (p.ty.tag === "Sort") {
+              sortArgs.push(
+                renderCoreToGoType(
+                  argCore,
+                  valEnv,
+                  localTypeNames,
+                  state.emittedDecls,
+                  state.globals,
+                  state.enumDefs,
+                ),
+              );
+              pEnv.push(evalCore(valEnv, state.globals, argCore));
+            } else if (p.isProp || p.implicit) {
+              const pTy = evalCore(pEnv, fnGlobals, p.ty);
+              pEnv.push(makeNeutralVar(i, p.name, pTy));
+            } else {
+              const pTy = evalCore(pEnv, fnGlobals, p.ty);
+              const argGo = compileExpr(argCore, env, state, localTypeNames, p.ty);
+              dataArgs.push(argGo);
+              pEnv.push(makeNeutralVar(i, p.name, pTy));
+            }
+          }
+          if (args.length === entry.params.length) {
+            const tpClause = sortArgs.length > 0 ? `[${sortArgs.join(", ")}]` : "";
+            return `${calleeGoName}${tpClause}(${dataArgs.join(", ")})`;
+          }
+        }
+      }
+      let curExpr = compileExpr(head, env, state, localTypeNames);
+      for (const a of args) {
+        if (a.tag === "Sort" || a.tag === "EqType" || a.tag === "Refl" || a.tag === "Proof") {
+          continue;
+        }
+        curExpr = `${curExpr}(${compileExpr(a, env, state, localTypeNames)})`;
+      }
+      return curExpr;
+    }
+
+    case "Lam": {
+      const domVal = evalCore(valEnv, state.globals, term.domain);
+      const isErased = domVal.tag === "VSort" || domVal.tag === "VEqType";
+      if (isErased) {
+        const nextSlot: CompileScopeSlot = {
+          kind: "erased",
+          goExpr: "struct{}{}",
+          valType: makeNeutralVar(env.length, term.name, domVal),
+        };
+        return compileExpr(term.body, [...env, nextSlot], state, localTypeNames, expectedType, expectedGoType);
+      }
+      const pName = makeFreshLocal(term.name, state.usedScopeNames, state.reservedGlobals);
+      const domGo = renderValueToGoType(domVal, localTypeNames, state.emittedDecls, state.enumDefs, env.length);
+      const nextSlot: CompileScopeSlot = {
+        kind: "runtime",
+        goExpr: pName,
+        rootLocal: pName,
+        valType: makeNeutralVar(env.length, term.name, domVal),
+      };
+      const bodyTy = inferCoreValue(
+        term.body,
+        [...valEnv, nextSlot.valType],
+        state.globals,
+        state.enumDefs,
+      );
+      const retGo = bodyTy
+        ? renderValueToGoType(bodyTy, localTypeNames, state.emittedDecls, state.enumDefs, env.length + 1)
+        : "any";
+      const bodyLines = compileReturnLines(
+        term.body,
+        [...env, nextSlot],
+        state,
+        localTypeNames,
+        "  ",
+        undefined,
+        retGo,
+      );
+      if (!state.usedLocals.has(pName)) {
+        bodyLines.unshift(`  _ = ${pName}`);
+      }
+      return `func(${pName} ${domGo}) ${retGo} {\n${bodyLines.join("\n")}\n}`;
+    }
+
+    case "Let":
+    case "If":
+    case "Match": {
+      const retTy =
+        expectedGoType ??
+        (expectedType
+          ? renderCoreToGoType(
+              expectedType,
+              valEnv,
+              localTypeNames,
+              state.emittedDecls,
+              state.globals,
+              state.enumDefs,
+            )
+          : (() => {
+              const inf = inferCoreValue(term, valEnv, state.globals, state.enumDefs);
+              return inf
+                ? renderValueToGoType(inf, localTypeNames, state.emittedDecls, state.enumDefs, env.length)
+                : "any";
+            })());
+      const bodyLines = compileReturnLines(
+        term,
+        env,
+        state,
+        localTypeNames,
+        "  ",
+        expectedType,
+        retTy,
+      );
+      return `func() ${retTy} {\n${bodyLines.join("\n")}\n}()`;
+    }
+  }
+}
+
+function compileReturnLines(
+  term: CoreTerm,
+  env: ReadonlyArray<CompileScopeSlot>,
+  state: EmitState,
+  localTypeNames: ReadonlyMap<number, string>,
+  indent: string,
+  expectedType: CoreTerm | undefined,
+  retGoType: string,
+): string[] {
+  const valEnv = env.map((s) => s.valType);
+
+  switch (term.tag) {
+    case "Let": {
+      const tyVal = evalCore(valEnv, state.globals, term.ty);
+      if (tyVal.tag === "VSort" || tyVal.tag === "VEqType") {
+        const slot: CompileScopeSlot = {
+          kind: "erased",
+          goExpr: "struct{}{}",
+          valType: tyVal,
+        };
+        return compileReturnLines(
+          term.body,
+          [...env, slot],
+          state,
+          localTypeNames,
+          indent,
+          expectedType,
+          retGoType,
+        );
+      }
+      const varName = makeFreshLocal(term.name, state.usedScopeNames, state.reservedGlobals);
+      const valGoTy = renderCoreToGoType(
+        term.ty,
+        valEnv,
+        localTypeNames,
+        state.emittedDecls,
+        state.globals,
+        state.enumDefs,
+      );
+      const rhsExpr = compileExpr(term.val, env, state, localTypeNames, term.ty, valGoTy);
+      const nextSlot: CompileScopeSlot = {
+        kind: "runtime",
+        goExpr: varName,
+        rootLocal: varName,
+        valType: makeNeutralVar(env.length, term.name, tyVal),
+      };
+      const restLines = compileReturnLines(
+        term.body,
+        [...env, nextSlot],
+        state,
+        localTypeNames,
+        indent,
+        expectedType,
+        retGoType,
+      );
+      const out = [`${indent}${varName} := ${rhsExpr}`];
+      if (!state.usedLocals.has(varName)) {
+        out.push(`${indent}_ = ${varName}`);
+      }
+      out.push(...restLines);
+      return out;
+    }
+
+    case "If": {
+      const condExpr = compileExpr(term.cond, env, state, localTypeNames);
+      const thenLines = compileReturnLines(
+        term.thenBranch,
+        env,
+        state,
+        localTypeNames,
+        `${indent}  `,
+        expectedType,
+        retGoType,
+      );
+      const elseLines = compileReturnLines(
+        term.elseBranch,
+        env,
+        state,
+        localTypeNames,
+        `${indent}  `,
+        expectedType,
+        retGoType,
+      );
+      return [
+        `${indent}if ${condExpr} {`,
+        ...thenLines,
+        `${indent}}`,
+        ...elseLines.map((l) => (l.startsWith(`${indent}  `) ? indent + l.slice(indent.length + 2) : l)),
+      ];
+    }
+
+    case "Match": {
+      if (term.enumName === "Nat") {
+        const scrutVar = makeFreshLocal("nScrut", state.usedScopeNames, state.reservedGlobals);
+        const scrutExpr = compileExpr(term.scrutinee, env, state, localTypeNames);
+        const zeroCase = term.cases.find((c) => c.variant === "Zero");
+        const succCase = term.cases.find((c) => c.variant === "Succ");
+        const lines: string[] = [`${indent}${scrutVar} := ${scrutExpr}`];
+        if (zeroCase) {
+          lines.push(`${indent}if ${scrutVar} == 0 {`);
+          lines.push(
+            ...compileReturnLines(
+              zeroCase.body,
+              env,
+              state,
+              localTypeNames,
+              `${indent}  `,
+              expectedType,
+              retGoType,
+            ),
+          );
+          lines.push(`${indent}}`);
+        }
+        if (succCase) {
+          const predBindRaw = succCase.bindings[0] ?? "k";
+          const predVar = makeFreshLocal(predBindRaw, state.usedScopeNames, state.reservedGlobals);
+          const succSlot: CompileScopeSlot = {
+            kind: "runtime",
+            goExpr: predVar,
+            rootLocal: predVar,
+            valType: makeNeutralVar(env.length, predBindRaw, { tag: "VPrimType", kind: "Nat" }),
+          };
+          const succLines = compileReturnLines(
+            succCase.body,
+            [...env, succSlot],
+            state,
+            localTypeNames,
+            indent,
+            expectedType,
+            retGoType,
+          );
+          lines.push(`${indent}${predVar} := ${scrutVar} - 1`);
+          if (!state.usedLocals.has(predVar)) {
+            lines.push(`${indent}_ = ${predVar}`);
+          }
+          lines.push(...succLines);
+        } else {
+          lines.push(`${indent}_ = ${scrutVar}`);
+          lines.push(`${indent}panic("unmatched Nat Succ case")`);
+        }
+        return lines;
+      }
+
+      const ed = state.enumDefs.get(term.enumName);
+      if (ed && ed.sortLevel === 0) {
+        const firstCase = term.cases[0];
+        if (firstCase) {
+          return compileReturnLines(
+            firstCase.body,
+            env,
+            state,
+            localTypeNames,
+            indent,
+            expectedType,
+            retGoType,
+          );
+        }
+      }
+
+      const scrutExpr = compileExpr(term.scrutinee, env, state, localTypeNames);
+      const sortIndices = getEnumSortParamIndices(ed);
+      const rawTypeArgs = term.typeArgs ?? [];
+      const renderedTps = sortIndices
+        .filter((idx) => idx < rawTypeArgs.length)
+        .map((idx) =>
+          renderCoreToGoType(
+            rawTypeArgs[idx]!,
+            valEnv,
+            localTypeNames,
+            state.emittedDecls,
+            state.globals,
+            state.enumDefs,
+          ),
+        );
+      const tpClause = renderedTps.length > 0 ? `[${renderedTps.join(", ")}]` : "";
+
+      const switchVar = makeFreshLocal("sv", state.usedScopeNames, state.reservedGlobals);
+      const compiledCases: Array<{ readonly variantGo: string; readonly lines: string[] }> = [];
+
+      for (const c of term.cases) {
+        const variantDef: GlobalEnumVariant | undefined = ed?.variants.find((vr) => vr.name === c.variant);
+        const taVals = rawTypeArgs.map((a) => evalCore(valEnv, state.globals, a));
+        const fEnv = ed ? taVals.slice(0, ed.params.length) : [];
+        const caseSlots: CompileScopeSlot[] = [];
+        const boundVars: Array<{ readonly localName: string; readonly fieldGoName: string }> = [];
+
+        if (variantDef) {
+          for (let fi = 0; fi < variantDef.fields.length; fi++) {
+            const f = variantDef.fields[fi]!;
+            const fVal = evalCore(fEnv, state.globals, f.ty);
+            const isErased = f.implicit || f.isProp || fVal.tag === "VEqType" || fVal.tag === "VSort";
+            if (isErased) {
+              const erasedSlot: CompileScopeSlot = {
+                kind: "erased",
+                goExpr: "struct{}{}",
+                valType: makeNeutralVar(env.length + fi, f.name, fVal),
+              };
+              caseSlots.push(erasedSlot);
+              fEnv.push(erasedSlot.valType);
+            } else {
+              const bindName = c.bindings[fi] ?? f.name;
+              const localVar = makeFreshLocal(bindName, state.usedScopeNames, state.reservedGlobals);
+              const fieldGoName = toGoExportedName(f.name);
+              const runtimeSlot: CompileScopeSlot = {
+                kind: "runtime",
+                goExpr: localVar,
+                rootLocal: localVar,
+                valType: makeNeutralVar(env.length + fi, bindName, fVal),
+              };
+              caseSlots.push(runtimeSlot);
+              boundVars.push({ localName: localVar, fieldGoName });
+              fEnv.push(runtimeSlot.valType);
+            }
+          }
+        } else {
+          for (let bi = 0; bi < c.bindings.length; bi++) {
+            const bName = c.bindings[bi]!;
+            caseSlots.push({
+              kind: "erased",
+              goExpr: "struct{}{}",
+              valType: makeNeutralVar(env.length + bi, bName, { tag: "VSort", level: 1 }),
+            });
+          }
+        }
+
+        const cLines = compileReturnLines(
+          c.body,
+          [...env, ...caseSlots],
+          state,
+          localTypeNames,
+          `${indent}  `,
+          expectedType,
+          retGoType,
+        );
+        const bindingsPrelude: string[] = [];
+        for (const bv of boundVars) {
+          if (state.usedLocals.has(bv.localName)) {
+            bindingsPrelude.push(`${indent}  ${bv.localName} := ${switchVar}.${bv.fieldGoName}`);
+            state.usedLocals.add(switchVar);
+          }
+        }
+        const variantGo = `${toGoExportedName(term.enumName)}${toGoExportedName(c.variant)}${tpClause}`;
+        compiledCases.push({
+          variantGo,
+          lines: [...bindingsPrelude, ...cLines],
+        });
+      }
+
+      const usesSwitchVar = state.usedLocals.has(switchVar);
+      const switchHead = usesSwitchVar
+        ? `${indent}switch ${switchVar} := (${scrutExpr}).(type) {`
+        : `${indent}switch (${scrutExpr}).(type) {`;
+      const lines: string[] = [switchHead];
+      for (const cc of compiledCases) {
+        lines.push(`${indent}case ${cc.variantGo}:`);
+        lines.push(...cc.lines);
+      }
+      lines.push(`${indent}default:`);
+      lines.push(`${indent}  panic("unreachable enum variant")`);
+      lines.push(`${indent}}`);
+      return lines;
+    }
+
+    case "Proof":
+      if (term.kind === "Absurd") {
+        return [`${indent}panic("unreachable absurd branch")`];
+      }
+      return [`${indent}return struct{}{}`];
+
+    default: {
+      if (retGoType === "struct{}") {
+        return [`${indent}return struct{}{}`];
+      }
+      const expr = compileExpr(term, env, state, localTypeNames, expectedType, retGoType);
+      return [`${indent}return ${expr}`];
+    }
+  }
+}
+
+function collectTermDependencies(
+  term: CoreTerm | undefined,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  outNames: Set<string>,
+  visitedFnBodies: Set<string>,
+): void {
+  if (!term) return;
+  switch (term.tag) {
+    case "Var":
+    case "Sort":
+    case "PrimType":
+    case "Lit":
+    case "Refl":
+    case "Proof":
+      return;
+    case "Global": {
+      const entry = globals.get(term.name);
+      if (entry) {
+        outNames.add(entry.name);
+        if (entry.tag === "Fn" && !visitedFnBodies.has(entry.name)) {
+          visitedFnBodies.add(entry.name);
+          const fnG = entry.moduleGlobals ?? globals;
+          for (const p of entry.params) {
+            collectTermDependencies(p.ty, fnG, enumDefs, outNames, visitedFnBodies);
+          }
+          collectTermDependencies(entry.retType, fnG, enumDefs, outNames, visitedFnBodies);
+          collectTermDependencies(entry.body, fnG, enumDefs, outNames, visitedFnBodies);
+        } else if (entry.tag === "TypeAlias") {
+          collectTermDependencies(entry.fullTerm, globals, enumDefs, outNames, visitedFnBodies);
+        }
+      }
+      return;
+    }
+    case "Pi":
+      collectTermDependencies(term.domain, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.codomain, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "Lam":
+      collectTermDependencies(term.domain, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.body, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "App":
+      collectTermDependencies(term.fn, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.arg, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "Let":
+      collectTermDependencies(term.ty, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.val, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.body, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "If":
+      collectTermDependencies(term.cond, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.thenBranch, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.elseBranch, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "RecordType":
+      for (const f of term.fields) {
+        collectTermDependencies(f.ty, globals, enumDefs, outNames, visitedFnBodies);
+      }
+      return;
+    case "RecordLit":
+      for (const f of term.fields) {
+        collectTermDependencies(f.val, globals, enumDefs, outNames, visitedFnBodies);
+      }
+      return;
+    case "Field":
+      collectTermDependencies(term.target, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "EnumType": {
+      outNames.add(term.enumName);
+      const ed = enumDefs.get(term.enumName);
+      if (ed && !visitedFnBodies.has(`enum:${ed.name}`)) {
+        visitedFnBodies.add(`enum:${ed.name}`);
+        for (const p of ed.params) collectTermDependencies(p.ty, globals, enumDefs, outNames, visitedFnBodies);
+        for (const v of ed.variants) {
+          for (const f of v.fields) {
+            collectTermDependencies(f.ty, globals, enumDefs, outNames, visitedFnBodies);
+          }
+        }
+      }
+      for (const ta of term.typeArgs ?? []) {
+        collectTermDependencies(ta, globals, enumDefs, outNames, visitedFnBodies);
+      }
+      return;
+    }
+    case "EnumVal":
+      outNames.add(term.enumName);
+      for (const ta of term.typeArgs ?? []) {
+        collectTermDependencies(ta, globals, enumDefs, outNames, visitedFnBodies);
+      }
+      for (const f of term.fields) {
+        collectTermDependencies(f.val, globals, enumDefs, outNames, visitedFnBodies);
+      }
+      return;
+    case "Match":
+      outNames.add(term.enumName);
+      for (const ta of term.typeArgs ?? []) {
+        collectTermDependencies(ta, globals, enumDefs, outNames, visitedFnBodies);
+      }
+      collectTermDependencies(term.scrutinee, globals, enumDefs, outNames, visitedFnBodies);
+      for (const c of term.cases) {
+        collectTermDependencies((c as CoreMatchCase).body, globals, enumDefs, outNames, visitedFnBodies);
+      }
+      return;
+    case "Unary":
+      collectTermDependencies(term.expr, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "Bin":
+      collectTermDependencies(term.left, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.right, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+    case "EqType":
+      collectTermDependencies(term.ty, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.left, globals, enumDefs, outNames, visitedFnBodies);
+      collectTermDependencies(term.right, globals, enumDefs, outNames, visitedFnBodies);
+      return;
+  }
+}
+
+interface CollectedDecls {
+  readonly globals: Map<string, GlobalEntry>;
+  readonly enumDefs: Map<string, GlobalEnumDef>;
+  readonly emitOrder: string[];
+  readonly laws: Array<{ readonly name: string; readonly signature: string }>;
+}
+
+function collectMergedProgramDecls(
+  programs: ReadonlyArray<CheckedProgram>,
+  externalSamePkgNames: ReadonlySet<string>,
+): CollectedDecls {
+  const mergedGlobals = new Map<string, GlobalEntry>();
+  const mergedEnums = new Map<string, GlobalEnumDef>();
+  const seenCanon = new Set<string>();
+  const emitOrder: string[] = [];
+  const laws: Array<{ readonly name: string; readonly signature: string }> = [];
+
+  for (const prog of programs) {
+    for (const [k, v] of prog.enumDefs) {
+      if (!mergedEnums.has(k)) mergedEnums.set(k, v);
+    }
+    for (const [k, v] of prog.globals) {
+      if (!mergedGlobals.has(v.name)) {
+        mergedGlobals.set(v.name, v);
+      }
+      if (!mergedGlobals.has(k)) {
+        mergedGlobals.set(k, v);
+      }
+    }
+
+    const reachable = new Set<string>();
+    const visitedBodies = new Set<string>();
+    for (const name of prog.declOrder) {
+      const entry = prog.globals.get(name);
+      if (!entry) continue;
+      if (entry.tag === "Law") {
+        laws.push({
+          name: entry.name,
+          signature: formatLawSummary(entry),
+        });
+        continue;
+      }
+      reachable.add(entry.name);
+      if (entry.tag === "TypeAlias") {
+        collectTermDependencies(entry.fullTerm, prog.globals, prog.enumDefs, reachable, visitedBodies);
+      } else if (entry.tag === "Enum") {
+        for (const p of entry.params) {
+          collectTermDependencies(p.ty, prog.globals, prog.enumDefs, reachable, visitedBodies);
+        }
+        for (const v of entry.variants) {
+          for (const f of v.fields) {
+            collectTermDependencies(f.ty, prog.globals, prog.enumDefs, reachable, visitedBodies);
+          }
+        }
+      } else if (entry.tag === "Fn") {
+        const fnG = entry.moduleGlobals ?? prog.globals;
+        for (const p of entry.params) {
+          collectTermDependencies(p.ty, fnG, prog.enumDefs, reachable, visitedBodies);
+        }
+        collectTermDependencies(entry.retType, fnG, prog.enumDefs, reachable, visitedBodies);
+        collectTermDependencies(entry.body, fnG, prog.enumDefs, reachable, visitedBodies);
+      }
+    }
+
+    // Add transitive dependencies before local declOrder items so definitions precede uses
+    const orderedCandidates: string[] = [];
+    for (const r of reachable) {
+      if (!prog.declOrder.includes(r)) {
+        orderedCandidates.push(r);
+      }
+    }
+    for (const name of prog.declOrder) {
+      const entry = prog.globals.get(name);
+      if (entry && entry.tag !== "Law") {
+        orderedCandidates.push(entry.name);
+      }
+    }
+
+    for (const canonName of orderedCandidates) {
+      if (canonName === "Nat" || canonName === "Int" || canonName === "Bool" || canonName === "String" || canonName === "Unit") {
+        continue;
+      }
+      if (externalSamePkgNames.has(canonName) || seenCanon.has(canonName)) {
+        continue;
+      }
+      const entry = mergedGlobals.get(canonName);
+      if (!entry || entry.tag === "Law") continue;
+      seenCanon.add(canonName);
+      emitOrder.push(canonName);
+    }
+  }
+
+  return { globals: mergedGlobals, enumDefs: mergedEnums, emitOrder, laws };
+}
+
+function formatLawSummary(law: Extract<GlobalEntry, { tag: "Law" }>): string {
+  const paramStrs: string[] = [];
+  const names: string[] = [];
+  for (const p of law.params) {
+    paramStrs.push(`${p.name}: ${prettyCore(p.ty, names)}`);
+    names.push(p.name);
+  }
+  const goalStr = prettyCore(law.goal, names);
+  return `law ${law.name}(${paramStrs.join(", ")}): ${goalStr}`;
+}
+
+function emitTypeAliasGo(
+  entry: GlobalTypeDef,
+  emittedDecls: ReadonlySet<string>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  reservedGlobals: ReadonlySet<string>,
+  stateForRefinement: EmitState,
+): string[] {
+  const goName = toGoExportedName(entry.name);
+  const lines: string[] = [];
+
+  // Extract optional outer Sort lam params on parameterized type alias
+  const typeParamNames: string[] = [];
+  const localTypeNames = new Map<number, string>();
+  const env: Value[] = [];
+  let bodyCore = entry.fullTerm;
+  let idx = 0;
+  while (bodyCore && bodyCore.tag === "Lam") {
+    if (bodyCore.domain.tag === "Sort") {
+      const tp = makeFreshTypeParamName(bodyCore.name, typeParamNames);
+      typeParamNames.push(tp);
+      localTypeNames.set(idx, tp);
+      env.push(makeNeutralVar(idx, tp, { tag: "VSort", level: 1 }));
+    } else {
+      const pTy = evalCore(env, globals, bodyCore.domain);
+      env.push(makeNeutralVar(idx, bodyCore.name, pTy));
+    }
+    bodyCore = bodyCore.body;
+    idx += 1;
+  }
+
+  const tpClause = typeParamNames.length > 0 ? `[${typeParamNames.map((t) => `${t} any`).join(", ")}]` : "";
+  const val = bodyCore ? evalCore(env, globals, bodyCore) : entry.value;
+
+  if (val.tag === "VRecordType") {
+    const structFields: Array<{ readonly origName: string; readonly goField: string; readonly goTy: string; readonly isProp: boolean; readonly tyCore: CoreTerm }> = [];
+    const fEnv = [...val.env];
+    for (let i = 0; i < val.fields.length; i++) {
+      const f = val.fields[i]!;
+      const fVal = evalCore(fEnv, val.globals, f.ty);
+      if (!f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
+        structFields.push({
+          origName: f.name,
+          goField: toGoExportedName(f.name),
+          goTy: renderValueToGoType(fVal, localTypeNames, emittedDecls, enumDefs, fEnv.length),
+          isProp: false,
+          tyCore: f.ty,
+        });
+      }
+      fEnv.push(makeNeutralVar(fEnv.length, f.name, fVal));
+    }
+
+    lines.push(`type ${goName}${tpClause} struct {`);
+    for (const sf of structFields) {
+      lines.push(`\t${sf.goField} ${sf.goTy} \`json:${JSON.stringify(sf.origName)}\``);
+    }
+    lines.push("}");
+
+    // Emit Check<TypeName> helper for 1-field refinement types `{ v: T | P(v) }`
+    if (
+      typeParamNames.length === 0 &&
+      val.fields.length === 2 &&
+      structFields.length === 1 &&
+      val.fields[1]!.isProp
+    ) {
+      const dataField = val.fields[0]!;
+      const propField = val.fields[1]!;
+      const dataGoTy = structFields[0]!.goTy;
+      const dataValTy = evalCore(val.env, val.globals, dataField.ty);
+      const localArg = makeFreshLocal(dataField.name, new Set(), reservedGlobals);
+      const predSlots: CompileScopeSlot[] = [
+        {
+          kind: "runtime",
+          goExpr: localArg,
+          rootLocal: localArg,
+          valType: makeNeutralVar(0, dataField.name, dataValTy),
+        },
+      ];
+      const predExpr = lowerPropTermToGoBool(propField.ty, predSlots, stateForRefinement, new Map());
+      if (predExpr) {
+        lines.push("");
+        lines.push(`func Check${goName}(${localArg} ${dataGoTy}) (${goName}, bool) {`);
+        lines.push(`\tif !(${predExpr}) {`);
+        lines.push(`\t\treturn ${goName}{}, false`);
+        lines.push("\t}");
+        lines.push(`\treturn ${goName}{${structFields[0]!.goField}: ${localArg}}, true`);
+        lines.push("}");
+      }
+    }
+  } else if (val.tag !== "VSort") {
+    const targetGo = renderValueToGoType(val, localTypeNames, emittedDecls, enumDefs, env.length);
+    lines.push(`type ${goName}${tpClause} = ${targetGo}`);
+  }
+
+  return lines;
+}
+
+function makeFreshTypeParamName(raw: string, existing: ReadonlyArray<string>): string {
+  const base = toGoExportedName(raw);
+  let candidate = base;
+  let i = 0;
+  while (existing.includes(candidate)) {
+    i += 1;
+    candidate = `${base}${i}`;
+  }
+  return candidate;
+}
+
+function emitEnumGo(
+  ed: GlobalEnumDef,
+  emittedDecls: ReadonlySet<string>,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): string[] {
+  if (ed.sortLevel === 0) {
+    return [];
+  }
+  const goName = toGoExportedName(ed.name);
+  const markerMethod = `is${goName}`;
+  const enumEnv: Value[] = [];
+  const localTypeNames = new Map<number, string>();
+  const typeParamNames: string[] = [];
+
+  for (let i = 0; i < ed.params.length; i++) {
+    const p = ed.params[i]!;
+    if (p.ty.tag === "Sort") {
+      const tp = makeFreshTypeParamName(p.name, typeParamNames);
+      typeParamNames.push(tp);
+      localTypeNames.set(i, tp);
+      enumEnv.push(makeNeutralVar(i, tp, { tag: "VSort", level: 1 }));
+    } else {
+      const pTy = evalCore(enumEnv, globals, p.ty);
+      enumEnv.push(makeNeutralVar(i, p.name, pTy));
+    }
+  }
+
+  const tpDecl = typeParamNames.length > 0 ? `[${typeParamNames.map((t) => `${t} any`).join(", ")}]` : "";
+  const tpUse = typeParamNames.length > 0 ? `[${typeParamNames.join(", ")}]` : "";
+
+  const lines: string[] = [
+    `type ${goName}${tpDecl} interface {`,
+    `\t${markerMethod}()`,
+    "}",
+  ];
+
+  for (const v of ed.variants) {
+    const vGoName = `${goName}${toGoExportedName(v.name)}`;
+    const curEnv = [...enumEnv];
+    const runtimeFields: Array<{ readonly origName: string; readonly goField: string; readonly goParam: string; readonly goTy: string }> = [];
+    const usedFieldParams = new Set<string>();
+
+    for (const f of v.fields) {
+      const fVal = evalCore(curEnv, globals, f.ty);
+      if (!f.implicit && !f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
+        const goTy = renderCoreToGoType(f.ty, curEnv, localTypeNames, emittedDecls, globals, enumDefs);
+        const goField = toGoExportedName(f.name);
+        const goParam = makeFreshLocal(f.name, usedFieldParams, new Set());
+        runtimeFields.push({ origName: f.name, goField, goParam, goTy });
+      }
+      curEnv.push(makeNeutralVar(curEnv.length, f.name, fVal));
+    }
+
+    lines.push("");
+    if (runtimeFields.length === 0) {
+      lines.push(`type ${vGoName}${tpDecl} struct{}`);
+    } else {
+      lines.push(`type ${vGoName}${tpDecl} struct {`);
+      for (const rf of runtimeFields) {
+        lines.push(`\t${rf.goField} ${rf.goTy} \`json:${JSON.stringify(rf.origName)}\``);
+      }
+      lines.push("}");
+    }
+    lines.push(`func (${vGoName}${tpUse}) ${markerMethod}() {}`);
+
+    const ctorParams = runtimeFields.map((rf) => `${rf.goParam} ${rf.goTy}`).join(", ");
+    const ctorInits = runtimeFields.map((rf) => `${rf.goField}: ${rf.goParam}`).join(", ");
+    lines.push(
+      `func New${vGoName}${tpDecl}(${ctorParams}) ${goName}${tpUse} { return ${vGoName}${tpUse}{${ctorInits}} }`,
+    );
+  }
+
+  return lines;
+}
+
+function lowerPropTermToGoBool(
+  propTerm: CoreTerm,
+  slots: ReadonlyArray<CompileScopeSlot>,
+  state: EmitState,
+  localTypeNames: ReadonlyMap<number, string>,
+): string | null {
+  try {
+    const unwrapped = isBoolTrueEqType(propTerm);
+    if (unwrapped) {
+      return compileExpr(unwrapped, slots, state, localTypeNames);
+    }
+    if (propTerm.tag === "EqType") {
+      const tyVal = evalCore(
+        slots.map((s) => s.valType),
+        state.globals,
+        propTerm.ty,
+      );
+      if (tyVal.tag === "VSort" || tyVal.tag === "VEqType") {
+        return null;
+      }
+      const l = compileExpr(propTerm.left, slots, state, localTypeNames);
+      const r = compileExpr(propTerm.right, slots, state, localTypeNames);
+      if (isComparableValue(tyVal, state.globals, state.enumDefs)) {
+        return `(${l} == ${r})`;
+      }
+      state.needsReflect = true;
+      return `reflect.DeepEqual(${l}, ${r})`;
+    }
+    const propTy = evalCore(
+      slots.map((s) => s.valType),
+      state.globals,
+      propTerm,
+    );
+    if (propTy.tag === "VPrimType" && propTy.kind === "Bool") {
+      return compileExpr(propTerm, slots, state, localTypeNames);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function emitFnGo(
+  def: GlobalFnDef,
+  emittedDecls: ReadonlySet<string>,
+  reservedGlobals: ReadonlySet<string>,
+  globalEnumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  fileSlug: string,
+  sharedStateFlags: { needsReflect: boolean; needsNatSub: boolean },
+): string[] {
+  const fnGlobals = def.moduleGlobals ?? new Map<string, GlobalEntry>();
+  const env: Value[] = [];
+  const localTypeNames = new Map<number, string>();
+  const typeParamNames: string[] = [];
+  const usedScopeNames = new Set<string>();
+
+  const paramSlots: CompileScopeSlot[] = [];
+  const dataParams: Array<{
+    readonly index: number;
+    readonly origName: string;
+    readonly goParam: string;
+    readonly goField: string;
+    readonly goTy: string;
+    readonly valTy: Value;
+    readonly coreTy: CoreTerm;
+  }> = [];
+  const propParams: Array<{ readonly index: number; readonly ty: CoreTerm }> = [];
+
+  for (let i = 0; i < def.params.length; i++) {
+    const p = def.params[i]!;
+    const domVal = evalCore(env, fnGlobals, p.ty);
+    if (p.ty.tag === "Sort") {
+      const tp = makeFreshTypeParamName(p.name, typeParamNames);
+      typeParamNames.push(tp);
+      localTypeNames.set(i, tp);
+      const nv = makeNeutralVar(i, tp, domVal);
+      env.push(nv);
+      paramSlots.push({ kind: "typeParam", goExpr: tp, valType: nv });
+    } else if (p.isProp) {
+      propParams.push({ index: i, ty: p.ty });
+      const nv = makeNeutralVar(i, p.name, domVal);
+      env.push(nv);
+      paramSlots.push({ kind: "erased", goExpr: "struct{}{}", valType: nv });
+    } else if (p.implicit || domVal.tag === "VEqType") {
+      const nv = makeNeutralVar(i, p.name, domVal);
+      env.push(nv);
+      paramSlots.push({ kind: "erased", goExpr: "struct{}{}", valType: nv });
+    } else {
+      const goParam = makeFreshLocal(p.name, usedScopeNames, reservedGlobals);
+      const goTy = renderCoreToGoType(
+        p.ty,
+        env,
+        localTypeNames,
+        emittedDecls,
+        fnGlobals,
+        globalEnumDefs,
+      );
+      const nv = makeNeutralVar(i, p.name, domVal);
+      env.push(nv);
+      paramSlots.push({
+        kind: "runtime",
+        goExpr: goParam,
+        rootLocal: goParam,
+        valType: nv,
+      });
+      dataParams.push({
+        index: i,
+        origName: p.name,
+        goParam,
+        goField: toGoExportedName(goParam),
+        goTy,
+        valTy: domVal,
+        coreTy: p.ty,
+      });
+    }
+  }
+
+  const retVal = evalCore(env, fnGlobals, def.retType);
+  if (retVal.tag === "VSort" || retVal.tag === "VEqType") {
+    return [];
+  }
+
+  const retGo = renderCoreToGoType(
+    def.retType,
+    env,
+    localTypeNames,
+    emittedDecls,
+    fnGlobals,
+    globalEnumDefs,
+  );
+  const goName = toGoExportedName(def.name);
+  const internalName = `_owl_${toGoPrivateName(def.name)}`;
+  const tpDecl = typeParamNames.length > 0 ? `[${typeParamNames.map((t) => `${t} any`).join(", ")}]` : "";
+  const tpUse = typeParamNames.length > 0 ? `[${typeParamNames.join(", ")}]` : "";
+
+  const emitState: EmitState = {
+    fileSlug,
+    globals: fnGlobals,
+    enumDefs: globalEnumDefs,
+    emittedDecls,
+    reservedGlobals,
+    usedScopeNames,
+    usedLocals: new Set(),
+    needsReflect: false,
+    needsNatSub: false,
+  };
+
+  const innerBody = unwrapLamBody(def.body, def.params.length);
+  const bodyLines = compileReturnLines(
+    innerBody,
+    paramSlots,
+    emitState,
+    localTypeNames,
+    "\t",
+    def.retType,
+    retGo,
+  );
+  for (const dp of dataParams) {
+    if (!emitState.usedLocals.has(dp.goParam)) {
+      bodyLines.unshift(`\t_ = ${dp.goParam}`);
+    }
+  }
+
+  const paramSig = dataParams.map((dp) => `${dp.goParam} ${dp.goTy}`).join(", ");
+  const lines: string[] = [];
+
+  if (propParams.length === 0) {
+    lines.push(`func ${goName}${tpDecl}(${paramSig}) ${retGo} {`);
+    lines.push(...bodyLines);
+    lines.push("}");
+  } else {
+    // 1. Unexported verified kernel implementation (called directly between verified Owl functions)
+    lines.push(`func ${internalName}${tpDecl}(${paramSig}) ${retGo} {`);
+    lines.push(...bodyLines);
+    lines.push("}");
+    lines.push("");
+
+    // 2. Argument-bound zero-forgery proof token struct
+    const proofName = `${goName}Proof`;
+    lines.push(`type ${proofName}${tpDecl} struct {`);
+    lines.push("\t_owlVerifiedByKernel bool");
+    for (const dp of dataParams) {
+      lines.push(`\t${dp.goField} ${dp.goTy}`);
+    }
+    lines.push("}");
+    lines.push("");
+
+    // 3. Proof-gated public entrypoint
+    const prfParam = makeFreshLocal("prf", new Set(dataParams.map((d) => d.goParam)), reservedGlobals);
+    const gatedParams = paramSig ? `${paramSig}, ${prfParam} ${proofName}${tpUse}` : `${prfParam} ${proofName}${tpUse}`;
+    lines.push(`func ${goName}${tpDecl}(${gatedParams}) ${retGo} {`);
+    const mismatchConds: string[] = [`!${prfParam}._owlVerifiedByKernel`];
+    for (const dp of dataParams) {
+      if (isComparableValue(dp.valTy, fnGlobals, globalEnumDefs)) {
+        mismatchConds.push(`${prfParam}.${dp.goField} != ${dp.goParam}`);
+      } else {
+        emitState.needsReflect = true;
+        mismatchConds.push(`!reflect.DeepEqual(${prfParam}.${dp.goField}, ${dp.goParam})`);
+      }
+    }
+    lines.push(`\tif ${mismatchConds.join(" || ")} {`);
+    lines.push(
+      `\t\tpanic(${JSON.stringify(
+        `[Owl Runtime Guard] invalid or mismatched ${proofName}; call Check${goName} or Try${goName}`,
+      )})`,
+    );
+    lines.push("\t}");
+    lines.push(`\treturn ${internalName}${tpUse}(${dataParams.map((d) => d.goParam).join(", ")})`);
+    lines.push("}");
+
+    // 4. Runtime precondition verifier & Try helper when all Prop params are decidable
+    const propState: EmitState = {
+      ...emitState,
+      usedScopeNames: new Set(usedScopeNames),
+      usedLocals: new Set(),
+    };
+    const boolChecks: string[] = [];
+    let allDecidable = true;
+    for (const pp of propParams) {
+      const lowered = lowerPropTermToGoBool(
+        pp.ty,
+        paramSlots.slice(0, pp.index),
+        propState,
+        localTypeNames,
+      );
+      if (!lowered) {
+        allDecidable = false;
+        break;
+      }
+      boolChecks.push(lowered);
+    }
+    if (allDecidable) {
+      emitState.needsReflect = emitState.needsReflect || propState.needsReflect;
+      emitState.needsNatSub = emitState.needsNatSub || propState.needsNatSub;
+
+      lines.push("");
+      lines.push(`func Check${goName}${tpDecl}(${paramSig}) (${proofName}${tpUse}, bool) {`);
+      for (const dp of dataParams) {
+        if (!propState.usedLocals.has(dp.goParam)) {
+          lines.push(`\t_ = ${dp.goParam}`);
+        }
+      }
+      if (boolChecks.length > 0) {
+        lines.push(`\tif !(${boolChecks.join(" && ")}) {`);
+        lines.push(`\t\treturn ${proofName}${tpUse}{}, false`);
+        lines.push("\t}");
+      }
+      const fieldInits = ["_owlVerifiedByKernel: true", ...dataParams.map((d) => `${d.goField}: ${d.goParam}`)];
+      lines.push(`\treturn ${proofName}${tpUse}{${fieldInits.join(", ")}}, true`);
+      lines.push("}");
+
+      lines.push("");
+      lines.push(`func Try${goName}${tpDecl}(${paramSig}) (${retGo}, bool) {`);
+      const callArgs = dataParams.map((d) => d.goParam).join(", ");
+      lines.push(`\tprf, ok := Check${goName}${tpUse}(${callArgs})`);
+      lines.push("\tif !ok {");
+      lines.push(`\t\tvar zero ${retGo}`);
+      lines.push("\t\treturn zero, false");
+      lines.push("\t}");
+      lines.push(`\treturn ${goName}${tpUse}(${callArgs ? `${callArgs}, prf` : "prf"}), true`);
+      lines.push("}");
+    }
+  }
+
+  sharedStateFlags.needsReflect = sharedStateFlags.needsReflect || emitState.needsReflect;
+  sharedStateFlags.needsNatSub = sharedStateFlags.needsNatSub || emitState.needsNatSub;
+  return lines;
+}
+
+export function generateGoFromPrograms(
+  programs: ReadonlyArray<CheckedProgram>,
+  options?: GenerateGoOptions,
+): string {
+  const pkgName = sanitizeGoPackageIdent(options?.packageName ?? "owlgen");
+  const fileSlug = (options?.fileSlug ?? sanitizeFileSlug(options?.sourceName ?? "owl")).replace(
+    /[^A-Za-z0-9_]/g,
+    "_",
+  );
+  const externalSamePkgNames = options?.externalSamePkgNames ?? new Set<string>();
+  const collected = collectMergedProgramDecls(programs, externalSamePkgNames);
+
+  const emittedDecls = new Set<string>(collected.emitOrder);
+  for (const ext of externalSamePkgNames) {
+    emittedDecls.add(ext);
+  }
+
+  const reservedGlobals = new Set<string>();
+  for (const name of emittedDecls) {
+    const g = collected.globals.get(name);
+    reservedGlobals.add(toGoExportedName(name));
+    if (g?.tag === "Fn") {
+      reservedGlobals.add(`_owl_${toGoPrivateName(name)}`);
+      reservedGlobals.add(`Check${toGoExportedName(name)}`);
+      reservedGlobals.add(`Try${toGoExportedName(name)}`);
+      reservedGlobals.add(`${toGoExportedName(name)}Proof`);
+    } else if (g?.tag === "Enum") {
+      for (const v of g.variants) {
+        const vn = `${toGoExportedName(name)}${toGoExportedName(v.name)}`;
+        reservedGlobals.add(vn);
+        reservedGlobals.add(`New${vn}`);
+      }
+    }
+  }
+
+  const sharedFlags = { needsReflect: false, needsNatSub: false };
+  const refCheckState: EmitState = {
+    fileSlug,
+    globals: collected.globals,
+    enumDefs: collected.enumDefs,
+    emittedDecls,
+    reservedGlobals,
+    usedScopeNames: new Set(),
+    usedLocals: new Set(),
+    needsReflect: false,
+    needsNatSub: false,
+  };
+
+  const declChunks: string[][] = [];
+  for (const canonName of collected.emitOrder) {
+    const entry = collected.globals.get(canonName);
+    if (!entry) continue;
+    if (entry.tag === "TypeAlias") {
+      const lines = emitTypeAliasGo(
+        entry,
+        emittedDecls,
+        collected.globals,
+        collected.enumDefs,
+        reservedGlobals,
+        refCheckState,
+      );
+      if (lines.length > 0) declChunks.push(lines);
+    } else if (entry.tag === "Enum") {
+      const lines = emitEnumGo(entry, emittedDecls, collected.globals, collected.enumDefs);
+      if (lines.length > 0) declChunks.push(lines);
+    } else if (entry.tag === "Fn") {
+      const lines = emitFnGo(
+        entry,
+        emittedDecls,
+        reservedGlobals,
+        collected.enumDefs,
+        fileSlug,
+        sharedFlags,
+      );
+      if (lines.length > 0) declChunks.push(lines);
+    }
+  }
+
+  sharedFlags.needsReflect = sharedFlags.needsReflect || refCheckState.needsReflect;
+  sharedFlags.needsNatSub = sharedFlags.needsNatSub || refCheckState.needsNatSub;
+
+  const headerLines: string[] = [
+    "// Code generated by Owl (hoo -> go). DO NOT EDIT.",
+  ];
+  if (options?.sourceName) {
+    headerLines.push(`// Source: ${options.sourceName}`);
+  }
+  if (collected.laws.length > 0) {
+    headerLines.push("//");
+    headerLines.push("// Verified Owl Laws:");
+    for (const l of collected.laws) {
+      headerLines.push(`//   - ${l.signature}`);
+    }
+  }
+  headerLines.push("");
+  headerLines.push(`package ${pkgName}`);
+
+  if (sharedFlags.needsReflect) {
+    headerLines.push("");
+    headerLines.push(`import "reflect"`);
+  }
+
+  if (sharedFlags.needsNatSub) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlNatSub_${fileSlug}(a, b uint64) uint64 {`,
+      "\tif a > b {",
+      "\t\treturn a - b",
+      "\t}",
+      "\treturn 0",
+      "}",
+    );
+  }
+
+  const parts: string[] = [headerLines.join("\n")];
+  for (const chunk of declChunks) {
+    parts.push(chunk.join("\n"));
+  }
+  parts.push("");
+
+  return parts.join("\n\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+}
+
+export function generateHooGo(meta: OwlModuleMeta, options?: GenerateGoOptions): string {
+  return generateGoFromPrograms([meta.checked], {
+    ...options,
+    sourceName: options?.sourceName ?? path.basename(meta.filePath),
+    fileSlug: options?.fileSlug ?? sanitizeFileSlug(meta.filePath),
+  });
+}
+
+function collectSiblingHooPackageSymbols(
+  dir: string,
+  excludeAbsPath: string | null,
+  sourceOverrides?: ReadonlyMap<string, string>,
+): Set<string> {
+  const names = new Set<string>();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir).filter((f) => f.endsWith(".hoo")).sort();
+  } catch {
+    return names;
+  }
+
+  for (const file of entries) {
+    const abs = path.resolve(dir, file);
+    if (excludeAbsPath && abs === path.resolve(excludeAbsPath)) {
+      continue;
+    }
+    const src = sourceOverrides?.get(abs) ?? fs.readFileSync(abs, "utf8");
+    if (!shouldAutoSyncHooGo(abs, src)) {
+      continue;
+    }
+    try {
+      const meta = loadHooModule(abs, sourceOverrides ? { sourceOverrides } : undefined);
+      for (const name of meta.checked.declOrder) {
+        const entry = meta.checked.globals.get(name);
+        if (entry && entry.tag !== "Law") {
+          names.add(entry.name);
+        }
+      }
+    } catch {
+      // Ignore broken sibling during partial edit
+    }
+  }
+  return names;
+}
+
+export function compileHooFileToGo(
+  hooFilePath: string,
+  options?: {
+    readonly packageName?: string;
+    readonly sourceOverrides?: ReadonlyMap<string, string>;
+  },
+): HooToGoCompileResult {
+  const absPath = path.resolve(hooFilePath);
+  const sourceText = options?.sourceOverrides?.get(absPath) ?? fs.readFileSync(absPath, "utf8");
+  const pkgName = resolveGoPackageName(absPath, sourceText, options?.packageName);
+  const meta = loadHooModule(
+    absPath,
+    options?.sourceOverrides ? { sourceOverrides: options.sourceOverrides } : undefined,
+  );
+  const externalSamePkgNames = collectSiblingHooPackageSymbols(
+    path.dirname(absPath),
+    absPath,
+    options?.sourceOverrides,
+  );
+  const goCode = generateHooGo(meta, {
+    packageName: pkgName,
+    sourceName: path.basename(absPath),
+    fileSlug: sanitizeFileSlug(absPath),
+    externalSamePkgNames,
+  });
+  return {
+    goCode,
+    outPath: getHooGoOutPath(absPath),
+    packageName: pkgName,
+  };
+}
+
+function buildInlineImportResolver(
+  baseDir: string,
+  sourceOverrides?: ReadonlyMap<string, string>,
+): NonNullable<CheckOptions["importResolver"]> {
+  return (specifier, span) => {
+    const targetPath = path.resolve(baseDir, specifier);
+    try {
+      const childMeta = loadHooModule(
+        targetPath,
+        sourceOverrides ? { sourceOverrides } : undefined,
+      );
+      return metaToImportedInfo(childMeta);
+    } catch (err) {
+      if (err instanceof OwlError) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new OwlError("Module", `Failed to import '${specifier}': ${msg}`, undefined, span);
+    }
+  };
+}
+
+function hasCustomHooInlineDecl(dir: string): boolean {
+  try {
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".go") && !f.endsWith(".gen.go"));
+    for (const f of files) {
+      const text = stripGoComments(fs.readFileSync(path.join(dir, f), "utf8"));
+      if (/\bfunc\s+hooInline\s*\(/.test(text)) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore errors
+  }
+  return false;
+}
+
+export function generateGoInlineStub(packageName: string): string {
+  return [
+    "// Code generated by Owl (hoo -> go). DO NOT EDIT.",
+    "",
+    `package ${sanitizeGoPackageIdent(packageName)}`,
+    "",
+    "func hooInline(string) struct{} { return struct{}{} }",
+    "",
+  ].join("\n");
+}
+
+export function analyzeGoInlineRegions(
+  goFilePath: string,
+  goSource: string,
+  sourceOverrides?: ReadonlyMap<string, string>,
+): {
+  readonly regions: ReadonlyArray<HooRegion>;
+  readonly programs: ReadonlyArray<CheckedProgram>;
+} {
+  const absPath = path.resolve(goFilePath);
+  const baseDir = path.dirname(absPath);
+  const regions = extractHooRegions(goSource, { language: "go" });
+  const priorModules = new Map<string, ImportedModuleInfo>();
+  const programs: CheckedProgram[] = [];
+  const importResolver = buildInlineImportResolver(baseDir, sourceOverrides);
+
+  for (const region of regions) {
+    const modules = new Map<string, ImportedModuleInfo>();
+    for (const dep of region.deps) {
+      const mod = priorModules.get(dep.sourceIdent);
+      if (mod) {
+        modules.set(dep.alias, mod);
+      }
+    }
+    const checkOptions: CheckOptions = {
+      ...(modules.size > 0 ? { modules } : {}),
+      importResolver,
+    };
+    const analysis = analyzeHoo(region.code, checkOptions);
+    if (analysis.diagnostics.length > 0) {
+      const first = analysis.diagnostics[0]!;
+      throw new OwlError(first.phase, first.message, region.code, first.span);
+    }
+    const checked = checkProgram(parseProgram(region.code), region.code, undefined, checkOptions);
+    programs.push(checked);
+    if (region.bindingName) {
+      priorModules.set(region.bindingName, analysis.moduleInfo);
+    }
+  }
+
+  return { regions, programs };
+}
+
+export function compileGoInlineFileToGo(
+  goFilePath: string,
+  options?: {
+    readonly packageName?: string;
+    readonly sourceOverrides?: ReadonlyMap<string, string>;
+  },
+): GoInlineCompileResult {
+  const absPath = path.resolve(goFilePath);
+  const baseDir = path.dirname(absPath);
+  const goSource = options?.sourceOverrides?.get(absPath) ?? fs.readFileSync(absPath, "utf8");
+  const pkgName = resolveGoPackageName(absPath, goSource, options?.packageName);
+  const { regions, programs } = analyzeGoInlineRegions(absPath, goSource, options?.sourceOverrides);
+  const externalSamePkgNames = collectSiblingHooPackageSymbols(
+    baseDir,
+    null,
+    options?.sourceOverrides,
+  );
+
+  const goCode = generateGoFromPrograms(programs, {
+    packageName: pkgName,
+    sourceName: path.basename(absPath),
+    fileSlug: sanitizeFileSlug(absPath),
+    externalSamePkgNames,
+  });
+
+  const usesHooInline = regions.some((r) => r.callee === "hooInline");
+  const needsInlineStub = usesHooInline && !hasCustomHooInlineDecl(baseDir);
+
+  return {
+    goCode,
+    outPath: getHooGoOutPath(absPath),
+    packageName: pkgName,
+    regionCount: regions.length,
+    needsInlineStub,
+    ...(needsInlineStub
+      ? {
+          inlineStubCode: generateGoInlineStub(pkgName),
+          inlineStubPath: path.join(baseDir, "hoo_inline.gen.go"),
+        }
+      : {}),
+  };
+}

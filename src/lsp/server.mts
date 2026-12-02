@@ -31,6 +31,11 @@ import {
 import type { CheckOptions, ImportedModuleInfo } from "../check.mts";
 import { generateHooDts } from "../dts_gen.mts";
 import { OwlError, type Span } from "../errors.mts";
+import {
+  compileGoInlineFileToGo,
+  compileHooFileToGo,
+  shouldAutoSyncHooGo,
+} from "../go_gen.mts";
 import { loadHooModule } from "../module.mts";
 import { extractHooRegions, extractTsImports, type HooRegion } from "./regions.mts";
 
@@ -51,6 +56,14 @@ const docCache = new Map<string, CachedDoc>();
 
 function isHooDoc(doc: TextDocument): boolean {
   return doc.languageId === "hoo" || doc.uri.endsWith(".hoo");
+}
+
+function isGoDoc(doc: TextDocument): boolean {
+  return doc.languageId === "go" || doc.uri.endsWith(".go");
+}
+
+function isGeneratedGoDoc(doc: TextDocument): boolean {
+  return doc.uri.endsWith("_hoo.gen.go") || doc.uri.endsWith("/hoo_inline.gen.go");
 }
 
 function getDocTextForUri(uri: string): string | null {
@@ -76,7 +89,7 @@ function findOpenDocByFsPath(absPath: string): TextDocument | undefined {
 function buildSourceOverrides(): Map<string, string> {
   const overrides = new Map<string, string>();
   for (const d of documents.all()) {
-    if (d.uri.startsWith("file://") && d.uri.endsWith(".hoo")) {
+    if (d.uri.startsWith("file://") && (d.uri.endsWith(".hoo") || d.uri.endsWith(".go"))) {
       overrides.set(path.resolve(fileURLToPath(d.uri)), d.getText());
     }
   }
@@ -247,7 +260,13 @@ function extractRegionsForDoc(doc: TextDocument): HooRegion[] {
   if (isHooDoc(doc)) {
     return [{ startOffset: 0, endOffset: text.length, code: text, deps: [] }];
   }
-  return extractHooRegions(text);
+  if (isGoDoc(doc)) {
+    if (isGeneratedGoDoc(doc)) {
+      return [];
+    }
+    return extractHooRegions(text, { language: "go" });
+  }
+  return extractHooRegions(text, { language: "ts" });
 }
 
 function getOrAnalyzeDocument(doc: TextDocument): CachedDoc {
@@ -342,26 +361,48 @@ function revalidateOpenDependents(): void {
   }
 }
 
-function syncDtsOnSave(doc: TextDocument): void {
-  if (!isHooDoc(doc) || !doc.uri.startsWith("file://")) {
+function writeFileIfChanged(targetPath: string, content: string): void {
+  const prev = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf8") : null;
+  if (prev !== content) {
+    fs.writeFileSync(targetPath, content, "utf8");
+  }
+}
+
+function syncGeneratedOnSave(doc: TextDocument): void {
+  if (!doc.uri.startsWith("file://")) {
     return;
   }
   const cached = getOrAnalyzeDocument(doc);
-  const hasErrors = cached.regions.some((r) => r.analysis.diagnostics.length > 0);
-  if (hasErrors) {
+  if (cached.regions.some((r) => r.analysis.diagnostics.length > 0)) {
     return;
   }
+
   try {
-    const hooPath = path.resolve(fileURLToPath(doc.uri));
-    const meta = loadHooModule(hooPath, { sourceOverrides: buildSourceOverrides() });
-    const dts = generateHooDts(meta, hooPath);
-    const dtsPath = path.join(
-      path.dirname(hooPath),
-      `${path.basename(hooPath, ".hoo")}.d.hoo.ts`,
-    );
-    const prev = fs.existsSync(dtsPath) ? fs.readFileSync(dtsPath, "utf8") : null;
-    if (prev !== dts) {
-      fs.writeFileSync(dtsPath, dts, "utf8");
+    const sourceOverrides = buildSourceOverrides();
+    if (isHooDoc(doc)) {
+      const hooPath = path.resolve(fileURLToPath(doc.uri));
+      const meta = loadHooModule(hooPath, { sourceOverrides });
+      const dts = generateHooDts(meta, hooPath);
+      const dtsPath = path.join(
+        path.dirname(hooPath),
+        `${path.basename(hooPath, ".hoo")}.d.hoo.ts`,
+      );
+      writeFileIfChanged(dtsPath, dts);
+
+      if (shouldAutoSyncHooGo(hooPath, doc.getText())) {
+        const goRes = compileHooFileToGo(hooPath, { sourceOverrides });
+        writeFileIfChanged(goRes.outPath, goRes.goCode);
+      }
+      return;
+    }
+
+    if (isGoDoc(doc) && !isGeneratedGoDoc(doc) && cached.regions.length > 0) {
+      const goPath = path.resolve(fileURLToPath(doc.uri));
+      const goRes = compileGoInlineFileToGo(goPath, { sourceOverrides });
+      writeFileIfChanged(goRes.outPath, goRes.goCode);
+      if (goRes.needsInlineStub && goRes.inlineStubPath && goRes.inlineStubCode) {
+        writeFileIfChanged(goRes.inlineStubPath, goRes.inlineStubCode);
+      }
     }
   } catch {
     // Non-fatal: diagnostics already surfaced in editor
@@ -393,7 +434,7 @@ documents.onDidChangeContent((change) => {
 });
 
 documents.onDidSave((event) => {
-  syncDtsOnSave(event.document);
+  syncGeneratedOnSave(event.document);
 });
 
 documents.onDidClose((event) => {

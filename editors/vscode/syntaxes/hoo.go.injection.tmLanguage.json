@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "scopeName": "inline.hoo.go",
+  "injectionSelector": "L:source.go -comment -string",
+  "patterns": [
+    {
+      "include": "#hoo-go-call"
+    }
+  ],
+  "repository": {
+    "hoo-go-call": {
+      "begin": "\\b(hooInline|hoo)\\s*(\\()(?=\\s*(?:\\{[^}]*\\}\\s*,\\s*)?`)",
+      "beginCaptures": {
+        "1": { "name": "entity.name.function.go" },
+        "2": { "name": "punctuation.definition.begin.bracket.round.go" }
+      },
+      "end": "(\\))",
+      "endCaptures": {
+        "1": { "name": "punctuation.definition.end.bracket.round.go" }
+      },
+      "patterns": [
+        {
+          "begin": "(`)",
+          "beginCaptures": {
+            "1": { "name": "punctuation.definition.string.begin.go" }
+          },
+          "end": "(`)",
+          "endCaptures": {
+            "1": { "name": "punctuation.definition.string.end.go" }
+          },
+          "contentName": "meta.embedded.block.hoo",
+          "patterns": [
+            {
+              "include": "source.hoo"
+            }
+          ]
+        },
+        {
+          "include": "$base"
+        }
+      ]
+    }
+  }
+}

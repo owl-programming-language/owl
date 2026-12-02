@@ -7,8 +7,13 @@ export interface HooRegion {
   readonly startOffset: number;
   readonly endOffset: number;
   readonly code: string;
+  readonly callee?: "hoo" | "hooInline";
   readonly bindingName?: string;
   readonly deps: ReadonlyArray<HooDepRef>;
+}
+
+export interface ExtractRegionsOptions {
+  readonly language?: "ts" | "go";
 }
 
 export interface TsHooImportRef {
@@ -45,7 +50,19 @@ function skipWhitespace(text: string, i: number): number {
   return i;
 }
 
-function findClosingBacktick(text: string, contentStart: number): { endOffset: number; hasInterpolation: boolean } {
+function findClosingRawBacktick(text: string, contentStart: number): { endOffset: number; hasInterpolation: boolean } {
+  const closeIdx = text.indexOf("`", contentStart);
+  return { endOffset: closeIdx, hasInterpolation: false };
+}
+
+function findClosingBacktick(
+  text: string,
+  contentStart: number,
+  rawBacktick = false,
+): { endOffset: number; hasInterpolation: boolean } {
+  if (rawBacktick) {
+    return findClosingRawBacktick(text, contentStart);
+  }
   let i = contentStart;
   let hasInterpolation = false;
   while (i < text.length) {
@@ -120,10 +137,11 @@ function parseDepsObject(raw: string): HooDepRef[] | null {
 function findPreviousBindingName(docText: string, hooStart: number): string | undefined {
   const windowStart = Math.max(0, hooStart - 160);
   const before = docText.slice(windowStart, hooStart);
-  const m = /(?:^|[\n;{}])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*$/.exec(
+  const m = /(?:^|[\n;{}])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*[^=\n;{}]*)?=\s*$/.exec(
     before,
   );
-  return m?.[1];
+  const ident = m?.[1];
+  return ident && ident !== "_" ? ident : undefined;
 }
 
 export function extractTsImports(docText: string): TsHooImportRef[] {
@@ -141,8 +159,31 @@ export function extractTsImports(docText: string): TsHooImportRef[] {
   return refs;
 }
 
-export function extractHooRegions(docText: string): HooRegion[] {
+function matchHooCallee(docText: string, i: number): "hooInline" | "hoo" | null {
+  if (i > 0 && (isIdentChar(docText[i - 1]!) || docText[i - 1] === ".")) {
+    return null;
+  }
+  if (
+    docText.startsWith("hooInline", i) &&
+    (i + 9 >= docText.length || !isIdentChar(docText[i + 9]!))
+  ) {
+    return "hooInline";
+  }
+  if (
+    docText.startsWith("hoo", i) &&
+    (i + 3 >= docText.length || !isIdentChar(docText[i + 3]!))
+  ) {
+    return "hoo";
+  }
+  return null;
+}
+
+export function extractHooRegions(
+  docText: string,
+  options?: ExtractRegionsOptions,
+): HooRegion[] {
   const regions: HooRegion[] = [];
+  const isGo = options?.language === "go";
   let i = 0;
 
   while (i < docText.length) {
@@ -163,7 +204,7 @@ export function extractHooRegions(docText: string): HooRegion[] {
       continue;
     }
 
-    // Single/double quoted strings
+    // Single/double quoted strings (and Go rune literals)
     if (ch === '"' || ch === "'") {
       const q = ch;
       i += 1;
@@ -181,73 +222,74 @@ export function extractHooRegions(docText: string): HooRegion[] {
       continue;
     }
 
-    // Unrelated template literal
+    // Unrelated template literal / Go raw string
     if (ch === "`") {
-      const { endOffset } = findClosingBacktick(docText, i + 1);
+      const { endOffset } = findClosingBacktick(docText, i + 1, isGo);
       i = endOffset >= 0 ? endOffset + 1 : docText.length;
       continue;
     }
 
-    // Check for identifier `hoo`
-    if (
-      ch === "h" &&
-      docText.startsWith("hoo", i) &&
-      (i === 0 || !isIdentChar(docText[i - 1]!)) &&
-      (i + 3 >= docText.length || !isIdentChar(docText[i + 3]!))
-    ) {
-      const bindingName = findPreviousBindingName(docText, i);
-      let j = skipWhitespace(docText, i + 3);
-      let isParenCall = false;
-      let deps: HooDepRef[] = [];
-      if (docText[j] === "(") {
-        isParenCall = true;
-        j = skipWhitespace(docText, j + 1);
-        if (docText[j] === "{") {
-          const braceStart = j;
-          j += 1;
-          let depth = 1;
-          while (j < docText.length && depth > 0) {
-            if (docText[j] === "{") depth += 1;
-            else if (docText[j] === "}") depth -= 1;
+    // Check for identifier `hooInline` or `hoo`
+    if (ch === "h") {
+      const callee = matchHooCallee(docText, i);
+      if (callee !== null) {
+        const rawBacktick = isGo || callee === "hooInline";
+        const bindingName = findPreviousBindingName(docText, i);
+        let j = skipWhitespace(docText, i + callee.length);
+        let isParenCall = false;
+        let deps: HooDepRef[] = [];
+        if (docText[j] === "(") {
+          isParenCall = true;
+          j = skipWhitespace(docText, j + 1);
+          if (docText[j] === "{") {
+            const braceStart = j;
             j += 1;
-          }
-          const parsedDeps = parseDepsObject(docText.slice(braceStart, j));
-          j = skipWhitespace(docText, j);
-          if (parsedDeps !== null && docText[j] === ",") {
-            deps = parsedDeps;
-            j = skipWhitespace(docText, j + 1);
-          } else {
-            j = braceStart;
+            let depth = 1;
+            while (j < docText.length && depth > 0) {
+              if (docText[j] === "{") depth += 1;
+              else if (docText[j] === "}") depth -= 1;
+              j += 1;
+            }
+            const parsedDeps = parseDepsObject(docText.slice(braceStart, j));
+            j = skipWhitespace(docText, j);
+            if (parsedDeps !== null && docText[j] === ",") {
+              deps = parsedDeps;
+              j = skipWhitespace(docText, j + 1);
+            } else {
+              j = braceStart;
+            }
           }
         }
-      }
-      if (docText[j] === "`") {
-        const startOffset = j + 1;
-        const { endOffset, hasInterpolation } = findClosingBacktick(docText, startOffset);
-        if (endOffset >= 0 && !hasInterpolation) {
-          if (isParenCall) {
-            const afterClose = skipWhitespace(docText, endOffset + 1);
-            if (docText[afterClose] === ")") {
+        if (docText[j] === "`") {
+          const startOffset = j + 1;
+          const { endOffset, hasInterpolation } = findClosingBacktick(docText, startOffset, rawBacktick);
+          if (endOffset >= 0 && !hasInterpolation) {
+            if (isParenCall) {
+              const afterClose = skipWhitespace(docText, endOffset + 1);
+              if (docText[afterClose] === ")") {
+                regions.push({
+                  startOffset,
+                  endOffset,
+                  code: docText.slice(startOffset, endOffset),
+                  callee,
+                  ...(bindingName !== undefined ? { bindingName } : {}),
+                  deps,
+                });
+                i = afterClose + 1;
+                continue;
+              }
+            } else if (!isGo && callee === "hoo") {
               regions.push({
                 startOffset,
                 endOffset,
                 code: docText.slice(startOffset, endOffset),
+                callee,
                 ...(bindingName !== undefined ? { bindingName } : {}),
                 deps,
               });
-              i = afterClose + 1;
+              i = endOffset + 1;
               continue;
             }
-          } else {
-            regions.push({
-              startOffset,
-              endOffset,
-              code: docText.slice(startOffset, endOffset),
-              ...(bindingName !== undefined ? { bindingName } : {}),
-              deps,
-            });
-            i = endOffset + 1;
-            continue;
           }
         }
       }

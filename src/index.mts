@@ -8,6 +8,20 @@ import { compileCheckedProgram } from "./codegen.mts";
 import { generateHooDts } from "./dts_gen.mts";
 import { OwlError } from "./errors.mts";
 import {
+  analyzeGoInlineRegions,
+  compileGoInlineFileToGo,
+  compileHooFileToGo,
+  generateGoFromPrograms,
+  generateGoInlineStub,
+  generateHooGo,
+  getHooGoOutPath,
+  resolveGoPackageName,
+  shouldAutoSyncHooGo,
+  type GenerateGoOptions,
+  type GoInlineCompileResult,
+  type HooToGoCompileResult,
+} from "./go_gen.mts";
+import {
   attachOwlMeta,
   extractOwlMeta,
   loadHooModule,
@@ -21,9 +35,21 @@ import type { HooModule, InferTypes, OwlProof } from "./ts_types.mts";
 export {
   OWL_META,
   OwlError,
+  analyzeGoInlineRegions,
+  compileGoInlineFileToGo,
+  compileHooFileToGo,
+  generateGoFromPrograms,
+  generateGoInlineStub,
   generateHooDts,
+  generateHooGo,
+  getHooGoOutPath,
   loadHooModule,
+  resolveGoPackageName,
+  shouldAutoSyncHooGo,
+  type GenerateGoOptions,
+  type GoInlineCompileResult,
   type HooModule,
+  type HooToGoCompileResult,
   type InferTypes,
   type OwlModuleMeta,
   type OwlProof,

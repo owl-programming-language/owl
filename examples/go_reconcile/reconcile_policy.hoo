@@ -1,0 +1,55 @@
+//go:package reconcile
+
+// MR !264 Guardrail (Standalone .hoo mode):
+// Bounded reconciliation state machine proving retry loops strictly decrease
+// potential and escalate to ReviewRequired instead of infinitely redelivering.
+enum ReconcileState {
+  Active(retriesLeft: Nat),
+  Completed,
+  ReviewRequired,
+}
+
+fn statePotential(s: ReconcileState) -> Nat {
+  match s {
+    case Active(r) => r + 1n,
+    case Completed => 0n,
+    case ReviewRequired => 0n,
+  }
+}
+
+fn onFailureOrLeaseExpired(s: ReconcileState) -> ReconcileState {
+  match s {
+    case Active(r) => match r {
+      case 0n => ReconcileState.ReviewRequired,
+      case Succ(k) => ReconcileState.Active(k),
+    },
+    case Completed => ReconcileState.Completed,
+    case ReviewRequired => ReconcileState.ReviewRequired,
+  }
+}
+
+fn onVerifiedSuccess(s: ReconcileState) -> ReconcileState {
+  match s {
+    case Active(_) => ReconcileState.Completed,
+    case Completed => ReconcileState.Completed,
+    case ReviewRequired => ReconcileState.ReviewRequired,
+  }
+}
+
+law failure_strictly_decreases_potential(r: Nat):
+  (statePotential(onFailureOrLeaseExpired(ReconcileState.Active(r))) < statePotential(ReconcileState.Active(r))) === true {
+  match r {
+    case 0n => refl,
+    case Succ(_) => by linear,
+  }
+}
+
+law exhausted_escalates_to_review():
+  onFailureOrLeaseExpired(ReconcileState.Active(0n)) === ReconcileState.ReviewRequired {
+  refl
+}
+
+law terminal_states_are_absorbing():
+  onFailureOrLeaseExpired(ReconcileState.ReviewRequired) === ReconcileState.ReviewRequired {
+  refl
+}

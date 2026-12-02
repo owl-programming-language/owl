@@ -23,6 +23,8 @@ const DOCUMENT_SELECTOR: Array<{ readonly scheme: string; readonly language: str
   { scheme: "file", language: "typescriptreact" },
   { scheme: "untitled", language: "typescript" },
   { scheme: "untitled", language: "typescriptreact" },
+  { scheme: "file", language: "go" },
+  { scheme: "untitled", language: "go" },
 ];
 
 export function activate(context: ExtensionContext): void {
