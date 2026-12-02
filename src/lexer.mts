@@ -27,6 +27,7 @@ export type TokenKind =
   | "Dot"
   | "Spread"
   | "Pipe"
+  | "At"
   | "Backslash"
   | "LParen"
   | "RParen"
@@ -45,6 +46,7 @@ const KEYWORDS = new Set([
   "type",
   "enum",
   "inductive",
+  "mutual",
   "fn",
   "law",
   "import",
@@ -61,6 +63,7 @@ const KEYWORDS = new Set([
   "unit",
   "Type",
   "Prop",
+  "Sort",
   "Nat",
   "Int",
   "Bool",
@@ -307,6 +310,7 @@ export function tokenize(source: string): Token[] {
       ",": "Comma",
       ".": "Dot",
       "|": "Pipe",
+      "@": "At",
       "\\": "Backslash",
       "(": "LParen",
       ")": "RParen",

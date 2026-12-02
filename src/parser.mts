@@ -11,6 +11,7 @@ import type {
 } from "./ast.mts";
 import { OwlError, type Span } from "./errors.mts";
 import { tokenize, type Token, type TokenKind } from "./lexer.mts";
+import { addOffset, normalizeLevel, type LevelExpr } from "./universe.mts";
 
 class Parser {
   private readonly tokens: ReadonlyArray<Token>;
@@ -99,14 +100,72 @@ class Parser {
           return this.parseFnDecl();
         case "law":
           return this.parseLawDecl();
+        case "mutual":
+          return this.parseMutualDecl();
       }
     }
     throw new OwlError(
       "Parser",
-      `Expected top-level declaration ('import', 'use', 'type', 'enum', 'inductive', 'fn', or 'law'), got '${tok.text}'`,
+      `Expected top-level declaration ('import', 'use', 'type', 'enum', 'inductive', 'mutual', 'fn', or 'law'), got '${tok.text}'`,
       this.source,
       tok.span,
     );
+  }
+
+  private parseUnivBinderList(): string[] {
+    if (!this.match("At")) {
+      return [];
+    }
+    this.expect("LBrace");
+    const params: string[] = [];
+    while (!this.is("RBrace") && !this.is("EOF")) {
+      const idTok = this.expect("Ident");
+      params.push(idTok.text);
+      if (!this.match("Comma")) {
+        break;
+      }
+    }
+    this.expect("RBrace");
+    return params;
+  }
+
+  private parseLevelExpr(): LevelExpr {
+    let base: LevelExpr;
+    const tok = this.peek();
+    if (tok.kind === "Number") {
+      this.advance();
+      base = { tag: "Lit", value: Number(tok.text) };
+    } else if (tok.kind === "Ident") {
+      this.advance();
+      if ((tok.text === "max" || tok.text === "imax") && this.match("LParen")) {
+        const l = this.parseLevelExpr();
+        this.expect("Comma");
+        const r = this.parseLevelExpr();
+        this.expect("RParen");
+        base = { tag: tok.text === "max" ? "Max" : "IMax", left: l, right: r };
+      } else {
+        base = { tag: "Param", name: tok.text };
+      }
+    } else {
+      throw new OwlError("Parser", `Expected universe level expression, got '${tok.text}'`, this.source, tok.span);
+    }
+    while (this.match("Plus")) {
+      const nTok = this.expect("Number");
+      base = addOffset(base, Number(nTok.text));
+    }
+    return normalizeLevel(base);
+  }
+
+  private parseMutualDecl(): SurfaceDecl {
+    const start = this.expect("Keyword", "mutual");
+    this.expect("LBrace");
+    const decls: SurfaceDecl[] = [];
+    while (!this.is("RBrace") && !this.is("EOF")) {
+      decls.push(this.parseDecl());
+      this.match("Semi");
+    }
+    this.expect("RBrace");
+    return { tag: "MutualDecl", decls, span: start.span };
   }
 
   private parseImportItem(): SurfaceImportItem {
@@ -202,6 +261,7 @@ class Parser {
   private parseTypeDecl(): SurfaceDecl {
     const start = this.expect("Keyword", "type");
     const nameTok = this.expect("Ident");
+    const univParams = this.parseUnivBinderList();
     const params = this.is("LParen") ? this.parseParamList() : [];
     this.expect("Eq");
     const body = this.parseExpr();
@@ -209,6 +269,7 @@ class Parser {
       tag: "TypeDecl",
       name: nameTok.text,
       nameSpan: nameTok.span,
+      ...(univParams.length > 0 ? { univParams } : {}),
       params,
       body,
       span: start.span,
@@ -218,6 +279,7 @@ class Parser {
   private parseEnumDecl(): SurfaceDecl {
     const start = this.match("Keyword", "enum") ?? this.expect("Keyword", "inductive");
     const nameTok = this.expect("Ident");
+    const univParams = this.parseUnivBinderList();
     const implicitParams =
       this.tryParse(() => {
         const ps = this.parseImplicitParamList();
@@ -270,6 +332,7 @@ class Parser {
       tag: "EnumDecl",
       name: nameTok.text,
       nameSpan: nameTok.span,
+      ...(univParams.length > 0 ? { univParams } : {}),
       params,
       ...(secondGroup !== undefined ? { indices: secondGroup } : {}),
       ...(targetSort !== undefined ? { targetSort } : {}),
@@ -281,7 +344,11 @@ class Parser {
   private parseFnDecl(): SurfaceDecl {
     const start = this.expect("Keyword", "fn");
     const nameTok = this.expect("Ident");
-    const implicitParams = this.is("LBrace") ? this.parseImplicitParamList() : [];
+    const univParams = this.parseUnivBinderList();
+    const implicitParams: SurfaceParam[] = [];
+    while (this.is("LBrace")) {
+      implicitParams.push(...this.parseImplicitParamList());
+    }
     const explicitParams = this.parseParamList();
     this.expect("Arrow");
     const retType = this.parseExpr();
@@ -290,6 +357,7 @@ class Parser {
       tag: "FnDecl",
       name: nameTok.text,
       nameSpan: nameTok.span,
+      ...(univParams.length > 0 ? { univParams } : {}),
       params: [...implicitParams, ...explicitParams],
       retType,
       body,
@@ -300,7 +368,11 @@ class Parser {
   private parseLawDecl(): SurfaceDecl {
     const start = this.expect("Keyword", "law");
     const nameTok = this.expect("Ident");
-    const implicitParams = this.is("LBrace") ? this.parseImplicitParamList() : [];
+    const univParams = this.parseUnivBinderList();
+    const implicitParams: SurfaceParam[] = [];
+    while (this.is("LBrace")) {
+      implicitParams.push(...this.parseImplicitParamList());
+    }
     const explicitParams = this.parseParamList();
     this.expect("Colon");
     const goal = this.parseExpr();
@@ -309,6 +381,7 @@ class Parser {
       tag: "LawDecl",
       name: nameTok.text,
       nameSpan: nameTok.span,
+      ...(univParams.length > 0 ? { univParams } : {}),
       params: [...implicitParams, ...explicitParams],
       goal,
       proof,
@@ -638,6 +711,17 @@ class Parser {
       } else if (this.match("Dot")) {
         const fieldTok = this.expect("Ident");
         expr = { tag: "Field", target: expr, field: fieldTok.text, span: fieldTok.span };
+      } else if (this.match("At")) {
+        this.expect("LBrace");
+        const levels: LevelExpr[] = [];
+        while (!this.is("RBrace") && !this.is("EOF")) {
+          levels.push(this.parseLevelExpr());
+          if (!this.match("Comma")) {
+            break;
+          }
+        }
+        this.expect("RBrace");
+        expr = { tag: "UnivInst", target: expr, levels, span: expr.span };
       } else {
         break;
       }
@@ -677,13 +761,26 @@ class Parser {
         case "Prop":
           this.advance();
           return { tag: "Sort", level: 0, span: tok.span };
+        case "Sort": {
+          this.advance();
+          this.expect("LParen");
+          const lvl = this.parseLevelExpr();
+          this.expect("RParen");
+          if (lvl.tag === "Lit") {
+            return { tag: "Sort", level: lvl.value, span: tok.span };
+          }
+          return { tag: "Sort", level: -1, levelExpr: lvl, span: tok.span };
+        }
         case "Type": {
           this.advance();
-          if (this.is("LParen") && this.peek(1).kind === "Number" && this.peek(2).kind === "RParen") {
-            this.advance();
-            const lvlTok = this.advance();
-            this.advance();
-            return { tag: "Sort", level: Number(lvlTok.text) + 1, span: tok.span };
+          if (this.match("LParen")) {
+            const inner = this.parseLevelExpr();
+            this.expect("RParen");
+            const shifted = normalizeLevel(addOffset(inner, 1));
+            if (shifted.tag === "Lit") {
+              return { tag: "Sort", level: shifted.value, span: tok.span };
+            }
+            return { tag: "Sort", level: -1, levelExpr: shifted, span: tok.span };
           }
           return { tag: "Sort", level: 1, span: tok.span };
         }

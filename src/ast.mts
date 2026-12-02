@@ -1,4 +1,5 @@
 import type { Span } from "./errors.mts";
+import type { LevelExpr } from "./universe.mts";
 
 export type PrimKind = "Nat" | "Int" | "Bool" | "String" | "Unit";
 
@@ -62,7 +63,7 @@ export interface SurfaceEnumVariant {
 }
 
 export type SurfaceExpr =
-  | { readonly tag: "Sort"; readonly level: number; readonly span?: Span }
+  | { readonly tag: "Sort"; readonly level: number; readonly levelExpr?: LevelExpr; readonly span?: Span }
   | { readonly tag: "PrimType"; readonly kind: PrimKind; readonly span?: Span }
   | {
       readonly tag: "IntToken";
@@ -175,6 +176,12 @@ export type SurfaceExpr =
       readonly span?: Span;
     }
   | {
+      readonly tag: "UnivInst";
+      readonly target: SurfaceExpr;
+      readonly levels: ReadonlyArray<LevelExpr>;
+      readonly span?: Span;
+    }
+  | {
       readonly tag: "Injection";
       readonly proof: SurfaceExpr;
       readonly fieldIndex: number;
@@ -207,6 +214,7 @@ export type SurfaceDecl =
       readonly tag: "TypeDecl";
       readonly name: string;
       readonly nameSpan?: Span;
+      readonly univParams?: ReadonlyArray<string>;
       readonly params: ReadonlyArray<SurfaceParam>;
       readonly body: SurfaceExpr;
       readonly span?: Span;
@@ -215,6 +223,7 @@ export type SurfaceDecl =
       readonly tag: "EnumDecl";
       readonly name: string;
       readonly nameSpan?: Span;
+      readonly univParams?: ReadonlyArray<string>;
       readonly params: ReadonlyArray<SurfaceParam>;
       readonly indices?: ReadonlyArray<SurfaceParam>;
       readonly targetSort?: SurfaceExpr;
@@ -225,6 +234,7 @@ export type SurfaceDecl =
       readonly tag: "FnDecl";
       readonly name: string;
       readonly nameSpan?: Span;
+      readonly univParams?: ReadonlyArray<string>;
       readonly params: ReadonlyArray<SurfaceParam>;
       readonly retType: SurfaceExpr;
       readonly body: SurfaceExpr;
@@ -234,9 +244,15 @@ export type SurfaceDecl =
       readonly tag: "LawDecl";
       readonly name: string;
       readonly nameSpan?: Span;
+      readonly univParams?: ReadonlyArray<string>;
       readonly params: ReadonlyArray<SurfaceParam>;
       readonly goal: SurfaceExpr;
       readonly proof: SurfaceExpr;
+      readonly span?: Span;
+    }
+  | {
+      readonly tag: "MutualDecl";
+      readonly decls: ReadonlyArray<SurfaceDecl>;
       readonly span?: Span;
     };
 
@@ -257,8 +273,8 @@ export interface CoreMatchCase {
 
 export type CoreTerm =
   | { readonly tag: "Var"; readonly index: number; readonly debugName?: string }
-  | { readonly tag: "Global"; readonly name: string }
-  | { readonly tag: "Sort"; readonly level: number }
+  | { readonly tag: "Global"; readonly name: string; readonly univArgs?: ReadonlyArray<LevelExpr> }
+  | { readonly tag: "Sort"; readonly level: number; readonly levelExpr?: LevelExpr }
   | { readonly tag: "PrimType"; readonly kind: PrimKind }
   | { readonly tag: "Lit"; readonly lit: CoreLit }
   | {
@@ -299,11 +315,13 @@ export type CoreTerm =
   | {
       readonly tag: "EnumType";
       readonly enumName: string;
+      readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly typeArgs?: ReadonlyArray<CoreTerm>;
     }
   | {
       readonly tag: "EnumVal";
       readonly enumName: string;
+      readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly typeArgs?: ReadonlyArray<CoreTerm>;
       readonly variant: string;
       readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm; readonly erased?: boolean }>;

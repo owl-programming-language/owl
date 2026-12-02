@@ -2,7 +2,7 @@
   "name": "owl-lang",
   "displayName": "Owl Language (Inline λC & Laws)",
   "description": "Syntax highlighting, live λC/linear proof diagnostics, Lean-style proof-state hovers, dot-completion, and go-to-definition for inline hoo(...) blocks in TypeScript/JavaScript.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "owl-lang",
   "license": "MIT",
   "engines": {

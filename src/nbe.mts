@@ -5,6 +5,16 @@ import type {
   DomainKind,
   PrimKind,
 } from "./ast.mts";
+import {
+  type LevelExpr,
+  levelEq,
+  levelOfSort,
+  makeSortCore,
+  makeVSort,
+  normalizeLevel,
+  prettyLevel,
+  substLevel,
+} from "./universe.mts";
 
 export type VType = Value;
 
@@ -24,6 +34,7 @@ export interface GlobalFnParam {
 export interface GlobalFnDef {
   readonly tag: "Fn";
   readonly name: string;
+  readonly univParams?: ReadonlyArray<string>;
   readonly params: ReadonlyArray<GlobalFnParam>;
   readonly retType: CoreTerm;
   readonly fullType: CoreTerm;
@@ -37,8 +48,11 @@ export interface GlobalFnDef {
 export interface GlobalTypeDef {
   readonly tag: "TypeAlias";
   readonly name: string;
+  readonly univParams?: ReadonlyArray<string>;
   readonly value: Value;
   readonly ty: Value;
+  readonly fullTerm?: CoreTerm;
+  readonly fullTyCore?: CoreTerm;
 }
 
 export interface GlobalEnumVariant {
@@ -55,17 +69,22 @@ export interface GlobalEnumVariant {
 export interface GlobalEnumDef {
   readonly tag: "Enum";
   readonly name: string;
+  readonly univParams?: ReadonlyArray<string>;
   readonly params: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm; readonly implicit?: boolean }>;
   readonly indices: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm }>;
   readonly sortLevel: number;
+  readonly sortLevelExpr?: LevelExpr;
   readonly variants: ReadonlyArray<GlobalEnumVariant>;
   readonly typeCtorVal?: Value;
   readonly typeCtorTy?: Value;
+  readonly typeCtorTerm?: CoreTerm;
+  readonly typeCtorTyCore?: CoreTerm;
 }
 
 export interface GlobalLawDef {
   readonly tag: "Law";
   readonly name: string;
+  readonly univParams?: ReadonlyArray<string>;
   readonly params: ReadonlyArray<GlobalFnParam>;
   readonly goal: CoreTerm;
   readonly fullType: CoreTerm;
@@ -84,7 +103,7 @@ export interface NeutralMatchCase {
 
 export type Neutral =
   | { readonly tag: "NVar"; readonly level: number; readonly debugName: string }
-  | { readonly tag: "NGlobal"; readonly name: string }
+  | { readonly tag: "NGlobal"; readonly name: string; readonly univArgs?: ReadonlyArray<LevelExpr> }
   | { readonly tag: "NApp"; readonly fn: Neutral; readonly arg: Value }
   | { readonly tag: "NField"; readonly target: Neutral; readonly field: string }
   | {
@@ -113,7 +132,7 @@ export type Neutral =
     };
 
 export type Value =
-  | { readonly tag: "VSort"; readonly level: number }
+  | { readonly tag: "VSort"; readonly level: number; readonly levelExpr?: LevelExpr }
   | { readonly tag: "VPrimType"; readonly kind: PrimKind }
   | { readonly tag: "VNat"; readonly value: bigint }
   | { readonly tag: "VInt"; readonly value: bigint }
@@ -137,6 +156,7 @@ export type Value =
       readonly def: GlobalFnDef;
       readonly globals: GlobalEnv;
       readonly args: ReadonlyArray<Value>;
+      readonly univArgs?: ReadonlyArray<LevelExpr>;
     }
   | {
       readonly tag: "VRecordType";
@@ -148,12 +168,14 @@ export type Value =
   | {
       readonly tag: "VEnumType";
       readonly enumName: string;
+      readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly typeArgs: ReadonlyArray<Value>;
       readonly isProp?: boolean;
     }
   | {
       readonly tag: "VEnumVal";
       readonly enumName: string;
+      readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly variant: string;
       readonly fields: ReadonlyArray<{ readonly name: string; readonly val: Value }>;
       readonly isProp?: boolean;
@@ -166,6 +188,175 @@ export type Value =
     }
   | { readonly tag: "VProof" }
   | { readonly tag: "VNeutral"; readonly ty: VType | null; readonly neu: Neutral };
+
+export function buildUnivSubst(
+  univParams: ReadonlyArray<string> | undefined,
+  univArgs: ReadonlyArray<LevelExpr> | undefined,
+): ReadonlyMap<string, LevelExpr> | null {
+  if (!univParams || univParams.length === 0 || !univArgs || univArgs.length === 0) {
+    return null;
+  }
+  const subst = new Map<string, LevelExpr>();
+  const n = Math.min(univParams.length, univArgs.length);
+  for (let i = 0; i < n; i++) {
+    subst.set(univParams[i]!, normalizeLevel(univArgs[i]!));
+  }
+  return subst.size > 0 ? subst : null;
+}
+
+export function substUnivInCore(
+  term: CoreTerm,
+  subst: ReadonlyMap<string, LevelExpr>,
+): CoreTerm {
+  if (subst.size === 0) return term;
+  switch (term.tag) {
+    case "Var":
+    case "PrimType":
+    case "Lit":
+    case "Refl":
+    case "Proof":
+      return term;
+    case "Global":
+      return term.univArgs && term.univArgs.length > 0
+        ? { tag: "Global", name: term.name, univArgs: term.univArgs.map((u) => substLevel(u, subst)) }
+        : term;
+    case "Sort":
+      return makeSortCore(substLevel(levelOfSort(term), subst));
+    case "Pi":
+      return {
+        tag: "Pi",
+        name: term.name,
+        domain: substUnivInCore(term.domain, subst),
+        codomain: substUnivInCore(term.codomain, subst),
+      };
+    case "Lam":
+      return {
+        tag: "Lam",
+        name: term.name,
+        domain: substUnivInCore(term.domain, subst),
+        body: substUnivInCore(term.body, subst),
+      };
+    case "App":
+      return {
+        tag: "App",
+        fn: substUnivInCore(term.fn, subst),
+        arg: substUnivInCore(term.arg, subst),
+      };
+    case "Let":
+      return {
+        tag: "Let",
+        name: term.name,
+        ty: substUnivInCore(term.ty, subst),
+        val: substUnivInCore(term.val, subst),
+        body: substUnivInCore(term.body, subst),
+      };
+    case "If":
+      return {
+        tag: "If",
+        cond: substUnivInCore(term.cond, subst),
+        thenBranch: substUnivInCore(term.thenBranch, subst),
+        elseBranch: substUnivInCore(term.elseBranch, subst),
+      };
+    case "RecordType":
+      return {
+        tag: "RecordType",
+        fields: term.fields.map((f) => ({
+          name: f.name,
+          ty: substUnivInCore(f.ty, subst),
+          ...(f.isProp ? { isProp: true } : {}),
+        })),
+      };
+    case "RecordLit":
+      return {
+        tag: "RecordLit",
+        fields: term.fields.map((f) => ({
+          name: f.name,
+          val: substUnivInCore(f.val, subst),
+          ...(f.erased ? { erased: true } : {}),
+        })),
+      };
+    case "Field":
+      return {
+        tag: "Field",
+        target: substUnivInCore(term.target, subst),
+        field: term.field,
+      };
+    case "EnumType":
+      return {
+        tag: "EnumType",
+        enumName: term.enumName,
+        ...(term.univArgs && term.univArgs.length > 0
+          ? { univArgs: term.univArgs.map((u) => substLevel(u, subst)) }
+          : {}),
+        ...(term.typeArgs && term.typeArgs.length > 0
+          ? { typeArgs: term.typeArgs.map((a) => substUnivInCore(a, subst)) }
+          : {}),
+      };
+    case "EnumVal":
+      return {
+        tag: "EnumVal",
+        enumName: term.enumName,
+        ...(term.univArgs && term.univArgs.length > 0
+          ? { univArgs: term.univArgs.map((u) => substLevel(u, subst)) }
+          : {}),
+        ...(term.typeArgs && term.typeArgs.length > 0
+          ? { typeArgs: term.typeArgs.map((a) => substUnivInCore(a, subst)) }
+          : {}),
+        variant: term.variant,
+        fields: term.fields.map((f) => ({
+          name: f.name,
+          val: substUnivInCore(f.val, subst),
+          ...(f.erased ? { erased: true } : {}),
+        })),
+      };
+    case "Match":
+      return {
+        tag: "Match",
+        enumName: term.enumName,
+        ...(term.typeArgs && term.typeArgs.length > 0
+          ? { typeArgs: term.typeArgs.map((a) => substUnivInCore(a, subst)) }
+          : {}),
+        scrutinee: substUnivInCore(term.scrutinee, subst),
+        cases: term.cases.map((c) => ({
+          variant: c.variant,
+          bindings: c.bindings,
+          body: substUnivInCore(c.body, subst),
+        })),
+      };
+    case "Unary":
+      return { tag: "Unary", op: term.op, expr: substUnivInCore(term.expr, subst) };
+    case "Bin":
+      return {
+        tag: "Bin",
+        op: term.op,
+        domainKind: term.domainKind,
+        left: substUnivInCore(term.left, subst),
+        right: substUnivInCore(term.right, subst),
+      };
+    case "EqType":
+      return {
+        tag: "EqType",
+        ty: substUnivInCore(term.ty, subst),
+        left: substUnivInCore(term.left, subst),
+        right: substUnivInCore(term.right, subst),
+      };
+  }
+}
+
+function sameUnivArgs(
+  a?: ReadonlyArray<LevelExpr>,
+  b?: ReadonlyArray<LevelExpr>,
+): boolean {
+  const al = a?.length ?? 0;
+  const bl = b?.length ?? 0;
+  if (al !== bl) return false;
+  for (let i = 0; i < al; i++) {
+    if (!levelEq(a![i]!, b![i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function makeNeutralVar(level: number, debugName: string, ty: VType | null): Value {
   return { tag: "VNeutral", ty, neu: { tag: "NVar", level, debugName } };
@@ -346,22 +537,35 @@ export function applyVal(fnVal: Value, arg: Value, globals: GlobalEnv): Value {
   if (fnVal.tag === "VRecFn") {
     const nextArgs = [...fnVal.args, arg];
     if (nextArgs.length < fnVal.def.params.length) {
-      return { tag: "VRecFn", def: fnVal.def, globals: fnVal.globals, args: nextArgs };
+      return {
+        tag: "VRecFn",
+        def: fnVal.def,
+        globals: fnVal.globals,
+        args: nextArgs,
+        ...(fnVal.univArgs && fnVal.univArgs.length > 0 ? { univArgs: fnVal.univArgs } : {}),
+      };
     }
     const recIdx = fnVal.def.recParamIndex ?? -1;
     const decArg = recIdx >= 0 ? nextArgs[recIdx] : undefined;
     const defGlobals = fnVal.def.moduleGlobals ?? fnVal.globals;
+    const uSubst = buildUnivSubst(fnVal.def.univParams, fnVal.univArgs);
     const canUnfoldRec =
       decArg !== undefined &&
       (decArg.tag === "VEnumVal" || decArg.tag === "VNat" || extractNatPred(decArg) !== null);
     if (canUnfoldRec && fnVal.def.innerBody !== undefined) {
-      return evalCore(nextArgs, defGlobals, fnVal.def.innerBody);
+      const inner = uSubst ? substUnivInCore(fnVal.def.innerBody, uSubst) : fnVal.def.innerBody;
+      return evalCore(nextArgs, defGlobals, inner);
     }
-    let neu: Neutral = { tag: "NGlobal", name: fnVal.def.name };
+    let neu: Neutral = {
+      tag: "NGlobal",
+      name: fnVal.def.name,
+      ...(fnVal.univArgs && fnVal.univArgs.length > 0 ? { univArgs: fnVal.univArgs } : {}),
+    };
     for (const a of nextArgs) {
       neu = { tag: "NApp", fn: neu, arg: a };
     }
-    const retTy = evalCore(nextArgs, defGlobals, fnVal.def.retType);
+    const retCore = uSubst ? substUnivInCore(fnVal.def.retType, uSubst) : fnVal.def.retType;
+    const retTy = evalCore(nextArgs, defGlobals, retCore);
     return { tag: "VNeutral", ty: retTy, neu };
   }
   if (fnVal.tag === "VProof") {
@@ -596,27 +800,58 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
       if (!entry) {
         throw new Error(`Unknown global '${term.name}'`);
       }
+      const uSubst = buildUnivSubst(entry.univParams, term.univArgs);
       if (entry.tag === "Enum") {
-        if ((entry.params.length + entry.indices.length) > 0 && entry.typeCtorVal) {
-          return entry.typeCtorVal;
+        const sortLE =
+          uSubst && entry.sortLevelExpr
+            ? substLevel(entry.sortLevelExpr, uSubst)
+            : (entry.sortLevelExpr ?? { tag: "Lit" as const, value: entry.sortLevel });
+        const isProp = sortLE.tag === "Lit" && sortLE.value === 0;
+        if ((entry.params.length + entry.indices.length) > 0) {
+          if (uSubst && entry.typeCtorTerm) {
+            return evalCore([], globals, substUnivInCore(entry.typeCtorTerm, uSubst));
+          }
+          if (entry.typeCtorVal) {
+            return entry.typeCtorVal;
+          }
         }
         return {
           tag: "VEnumType",
           enumName: entry.name,
+          ...(term.univArgs && term.univArgs.length > 0
+            ? { univArgs: term.univArgs.map(normalizeLevel) }
+            : {}),
           typeArgs: [],
-          ...(entry.sortLevel === 0 ? { isProp: true } : {}),
+          ...(isProp ? { isProp: true } : {}),
         };
       }
       if (entry.tag === "Law") {
         return { tag: "VProof" };
       }
+      if (entry.tag === "TypeAlias") {
+        if (uSubst && entry.fullTerm) {
+          return evalCore([], globals, substUnivInCore(entry.fullTerm, uSubst));
+        }
+        return entry.value;
+      }
       if (entry.tag === "Fn" && entry.recParamIndex !== undefined) {
-        return { tag: "VRecFn", def: entry, globals: entry.moduleGlobals ?? globals, args: [] };
+        return {
+          tag: "VRecFn",
+          def: entry,
+          globals: entry.moduleGlobals ?? globals,
+          args: [],
+          ...(term.univArgs && term.univArgs.length > 0
+            ? { univArgs: term.univArgs.map(normalizeLevel) }
+            : {}),
+        };
+      }
+      if (entry.tag === "Fn" && uSubst) {
+        return evalCore([], entry.moduleGlobals ?? globals, substUnivInCore(entry.body, uSubst));
       }
       return entry.value;
     }
     case "Sort":
-      return { tag: "VSort", level: term.level };
+      return makeVSort(levelOfSort(term));
     case "PrimType":
       return { tag: "VPrimType", kind: term.kind };
     case "Lit": {
@@ -694,20 +929,36 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
       return projectField(evalCore(env, globals, term.target), term.field);
     case "EnumType": {
       const gEnum = globals.get(term.enumName);
-      const isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
+      let isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
+      if (gEnum?.tag === "Enum" && gEnum.sortLevelExpr) {
+        const uSubst = buildUnivSubst(gEnum.univParams, term.univArgs);
+        const sortLE = uSubst ? substLevel(gEnum.sortLevelExpr, uSubst) : gEnum.sortLevelExpr;
+        isProp = sortLE.tag === "Lit" && sortLE.value === 0;
+      }
       return {
         tag: "VEnumType",
         enumName: term.enumName,
+        ...(term.univArgs && term.univArgs.length > 0
+          ? { univArgs: term.univArgs.map(normalizeLevel) }
+          : {}),
         typeArgs: (term.typeArgs ?? []).map((a) => evalCore(env, globals, a)),
         ...(isProp ? { isProp: true } : {}),
       };
     }
     case "EnumVal": {
       const gEnum = globals.get(term.enumName);
-      const isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
+      let isProp = gEnum?.tag === "Enum" && gEnum.sortLevel === 0;
+      if (gEnum?.tag === "Enum" && gEnum.sortLevelExpr) {
+        const uSubst = buildUnivSubst(gEnum.univParams, term.univArgs);
+        const sortLE = uSubst ? substLevel(gEnum.sortLevelExpr, uSubst) : gEnum.sortLevelExpr;
+        isProp = sortLE.tag === "Lit" && sortLE.value === 0;
+      }
       return {
         tag: "VEnumVal",
         enumName: term.enumName,
+        ...(term.univArgs && term.univArgs.length > 0
+          ? { univArgs: term.univArgs.map(normalizeLevel) }
+          : {}),
         variant: term.variant,
         fields: term.fields.map((f) => ({ name: f.name, val: evalCore(env, globals, f.val) })),
         ...(isProp ? { isProp: true } : {}),
@@ -813,7 +1064,9 @@ export function quoteNeutral(depth: number, neu: Neutral): CoreTerm {
     case "NVar":
       return { tag: "Var", index: depth - 1 - neu.level, debugName: neu.debugName };
     case "NGlobal":
-      return { tag: "Global", name: neu.name };
+      return neu.univArgs && neu.univArgs.length > 0
+        ? { tag: "Global", name: neu.name, univArgs: neu.univArgs }
+        : { tag: "Global", name: neu.name };
     case "NApp":
       return { tag: "App", fn: quoteNeutral(depth, neu.fn), arg: quote(depth, neu.arg) };
     case "NField":
@@ -873,7 +1126,7 @@ export function quoteNeutral(depth: number, neu: Neutral): CoreTerm {
 export function quote(depth: number, val: Value): CoreTerm {
   switch (val.tag) {
     case "VSort":
-      return { tag: "Sort", level: val.level };
+      return makeSortCore(levelOfSort(val));
     case "VPrimType":
       return { tag: "PrimType", kind: val.kind };
     case "VNat":
@@ -903,9 +1156,11 @@ export function quote(depth: number, val: Value): CoreTerm {
       const paramLams: Array<{ readonly name: string; readonly domain: CoreTerm }> = [];
       const envSoFar = [...val.args];
       const defGlobals = val.def.moduleGlobals ?? val.globals;
+      const uSubst = buildUnivSubst(val.def.univParams, val.univArgs);
       for (let i = val.args.length; i < val.def.params.length; i++) {
         const p = val.def.params[i]!;
-        const domVal = evalCore(envSoFar, defGlobals, p.ty);
+        const pTyCore = uSubst ? substUnivInCore(p.ty, uSubst) : p.ty;
+        const domVal = evalCore(envSoFar, defGlobals, pTyCore);
         const domCore = quote(depth + paramLams.length, domVal);
         const fresh = makeNeutralVar(depth + paramLams.length, p.name, domVal);
         paramLams.push({ name: p.name, domain: domCore });
@@ -939,17 +1194,17 @@ export function quote(depth: number, val: Value): CoreTerm {
         })),
       };
     case "VEnumType":
-      return val.typeArgs.length > 0
-        ? {
-            tag: "EnumType",
-            enumName: val.enumName,
-            typeArgs: val.typeArgs.map((a) => quote(depth, a)),
-          }
-        : { tag: "EnumType", enumName: val.enumName };
+      return {
+        tag: "EnumType",
+        enumName: val.enumName,
+        ...(val.univArgs && val.univArgs.length > 0 ? { univArgs: val.univArgs } : {}),
+        ...(val.typeArgs.length > 0 ? { typeArgs: val.typeArgs.map((a) => quote(depth, a)) } : {}),
+      };
     case "VEnumVal":
       return {
         tag: "EnumVal",
         enumName: val.enumName,
+        ...(val.univArgs && val.univArgs.length > 0 ? { univArgs: val.univArgs } : {}),
         variant: val.variant,
         fields: val.fields.map((f) => ({ name: f.name, val: quote(depth, f.val) })),
       };
@@ -975,7 +1230,7 @@ function convNeutral(depth: number, n1: Neutral, n2: Neutral, strictOnly = false
     case "NVar":
       return n2.tag === "NVar" && n1.level === n2.level;
     case "NGlobal":
-      return n2.tag === "NGlobal" && n1.name === n2.name;
+      return n2.tag === "NGlobal" && n1.name === n2.name && sameUnivArgs(n1.univArgs, n2.univArgs);
     case "NApp":
       return (
         n2.tag === "NApp" &&
@@ -1037,7 +1292,11 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
 
   // Recursive function fast-path & eta expansion
   if (!strictOnly && v1.tag === "VRecFn" && v2.tag === "VRecFn") {
-    if (v1.def.name === v2.def.name && v1.args.length === v2.args.length) {
+    if (
+      v1.def.name === v2.def.name &&
+      v1.args.length === v2.args.length &&
+      sameUnivArgs(v1.univArgs, v2.univArgs)
+    ) {
       let same = true;
       for (let i = 0; i < v1.args.length; i++) {
         if (!conv(depth, v1.args[i]!, v2.args[i]!, strictOnly)) {
@@ -1053,7 +1312,9 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
     if (v2.tag === "VNeutral" || v2.tag === "VLam" || v2.tag === "VRecFn") {
       const defGlobals = v1.def.moduleGlobals ?? v1.globals;
       const param = v1.def.params[v1.args.length]!;
-      const domVal = evalCore(v1.args, defGlobals, param.ty);
+      const uSubst = buildUnivSubst(v1.def.univParams, v1.univArgs);
+      const pTyCore = uSubst ? substUnivInCore(param.ty, uSubst) : param.ty;
+      const domVal = evalCore(v1.args, defGlobals, pTyCore);
       const fresh = makeNeutralVar(depth, param.name, domVal);
       return conv(
         depth + 1,
@@ -1068,7 +1329,9 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
     if (v1.tag === "VNeutral" || v1.tag === "VLam") {
       const defGlobals = v2.def.moduleGlobals ?? v2.globals;
       const param = v2.def.params[v2.args.length]!;
-      const domVal = evalCore(v2.args, defGlobals, param.ty);
+      const uSubst = buildUnivSubst(v2.def.univParams, v2.univArgs);
+      const pTyCore = uSubst ? substUnivInCore(param.ty, uSubst) : param.ty;
+      const domVal = evalCore(v2.args, defGlobals, pTyCore);
       const fresh = makeNeutralVar(depth, param.name, domVal);
       return conv(
         depth + 1,
@@ -1103,7 +1366,7 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
 
   switch (v1.tag) {
     case "VSort":
-      return v2.tag === "VSort" && v1.level === v2.level;
+      return v2.tag === "VSort" && levelEq(levelOfSort(v1), levelOfSort(v2));
     case "VPrimType":
       return v2.tag === "VPrimType" && v1.kind === v2.kind;
     case "VNat":
@@ -1163,6 +1426,7 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
       if (
         v2.tag !== "VEnumType" ||
         v1.enumName !== v2.enumName ||
+        !sameUnivArgs(v1.univArgs, v2.univArgs) ||
         v1.typeArgs.length !== v2.typeArgs.length
       ) {
         return false;
@@ -1211,7 +1475,7 @@ export function prettyCore(term: CoreTerm, names: ReadonlyArray<string> = []): s
     case "Global":
       return term.name;
     case "Sort":
-      return term.level === 0 ? "Prop" : term.level === 1 ? "Type" : `Type(${term.level - 1})`;
+      return prettyLevel(levelOfSort(term));
     case "PrimType":
       return term.kind;
     case "Lit":

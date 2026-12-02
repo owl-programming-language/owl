@@ -55,15 +55,22 @@ type ReplaceChar<
   ? ReplaceChar<T, From, To, `${Acc}${H}${To}`>
   : `${Acc}${S}`;
 
+type StripUnivAnnotations<S extends string, Acc extends string = ""> =
+  S extends `${infer H}@{${string}}${infer T}`
+    ? StripUnivAnnotations<T, `${Acc}${H}`>
+    : `${Acc}${S}`;
+
 type CleanCode<S extends string> = Trim<
-  ReplaceChar<
+  StripUnivAnnotations<
     ReplaceChar<
-      ReplaceChar<StripBlockComments<StripLineComments<S>>, "\r\n", " ">,
-      "\n",
+      ReplaceChar<
+        ReplaceChar<StripBlockComments<StripLineComments<S>>, "\r\n", " ">,
+        "\n",
+        " "
+      >,
+      "\t",
       " "
-    >,
-    "\t",
-    " "
+    >
   >
 >;
 
@@ -335,7 +342,7 @@ type ResolveType<
   : T extends "Bool" ? boolean
   : T extends "String" ? string
   : T extends "Unit" ? void
-  : T extends "Prop" | "Type" | `Type(${string})` ? unknown
+  : T extends "Prop" | "Type" | `Type(${string})` | `Sort(${string})` ? unknown
   : T extends keyof TMap ? TMap[T]
   : T extends `{${infer Inner}}` ? ResolveRefinementOrRecord<Inner, TMap, Deps, GenNames>
   : T extends `${string}->${string}` ? ResolveArrow<T, TMap, Deps, GenNames>
@@ -405,7 +412,7 @@ type EnumCtorNamespace<
 // ============================================================================
 
 type IsTypeUniverse<T extends string> =
-  Trim<T> extends "Type" | "Prop" | `Type(${string})` ? true : false;
+  Trim<T> extends "Type" | "Prop" | `Type(${string})` | `Sort(${string})` ? true : false;
 
 type StripArrows<T extends string> = ReplaceChar<T, "->", " ">;
 
@@ -701,39 +708,65 @@ type ParseDecls<
                   GenNames
                 >
           : Exports & { readonly $types: TMap }
+    : C extends `mutual {${infer AfterMutual}`
+      ? SkipBraceBlock<AfterMutual> extends [infer MutualInner extends string, infer MutualRest extends string]
+        ? ParseDecls<`${MutualInner} ${MutualRest}`, Deps, TMap, Exports, GenNames>
+        : Exports & { readonly $types: TMap }
+    : C extends `mutual{${infer AfterMutual2}`
+      ? SkipBraceBlock<AfterMutual2> extends [infer MutualInner2 extends string, infer MutualRest2 extends string]
+        ? ParseDecls<`${MutualInner2} ${MutualRest2}`, Deps, TMap, Exports, GenNames>
+        : Exports & { readonly $types: TMap }
     : C extends `type ${infer Name} = {${infer After}`
       ? SkipBraceBlock<After> extends [infer FieldsStr extends string, infer Rest extends string]
-        ? ParseDecls<
-            Rest,
-            Deps,
-            TMap & Record<Trim<Name>, ResolveRefinementOrRecord<FieldsStr, TMap, Deps, GenNames>>,
-            Exports,
-            GenNames
-          >
+        ? (Trim<Name> extends `${infer BaseName}(${string})` ? Trim<BaseName> : Trim<Name>) extends infer CleanTypeName extends string
+          ? ParseDecls<
+              Rest,
+              Deps,
+              TMap & Record<CleanTypeName, ResolveRefinementOrRecord<FieldsStr, TMap, Deps, GenNames>>,
+              Exports,
+              GenNames
+            >
+          : Exports & { readonly $types: TMap }
         : Exports & { readonly $types: TMap }
     : C extends `enum ${infer Header}{${infer After}`
       ? ParseEnumLikeDecl<Header, After, Deps, TMap, Exports, GenNames>
     : C extends `inductive ${infer Header}{${infer After}`
       ? ParseEnumLikeDecl<Header, After, Deps, TMap, Exports, GenNames>
-    : C extends `fn ${infer RawHead}(${infer AfterLParen}`
-      ? Trim<RawHead> extends `${infer Name}{${infer ImplBrace}`
-        ? ImplBrace extends `${infer ImplParamsStr}}`
+    : C extends `fn ${infer FnAfter}`
+      ? Trim<FnAfter> extends `${infer RawHead}(${infer AfterLParen}`
+        ? RawHead extends `${infer Name}{${infer AfterImplOpen}`
           ? HasNoIdentBreak<Trim<Name>> extends true
-            ? ParseFnTail<Trim<Name>, SplitTopCommas<ImplParamsStr>, AfterLParen, Deps, TMap, Exports, GenNames>
-            : Exports & { readonly $types: TMap }
-          : Exports & { readonly $types: TMap }
-        : HasNoIdentBreak<Trim<RawHead>> extends true
-          ? ParseFnTail<Trim<RawHead>, [], AfterLParen, Deps, TMap, Exports, GenNames>
-          : Exports & { readonly $types: TMap }
-    : C extends `law ${string}(${infer AfterLParen}`
-      ? TakeParenBlock<AfterLParen> extends [string, infer AfterParams extends string]
-        ? AfterParams extends `${string}{${infer AfterBrace1}`
-          ? SkipBraceBlock<AfterBrace1> extends [string, infer Rest1 extends string]
-            ? Trim<Rest1> extends `{${infer AfterBrace2}`
-              ? SkipBraceBlock<AfterBrace2> extends [string, infer Rest2 extends string]
-                ? ParseDecls<Rest2, Deps, TMap, Exports, GenNames>
+            ? (FnAfter extends `${Name}{${infer FullAfterImpl}` ? SkipBraceBlock<FullAfterImpl> : never) extends [infer ImplParamsStr extends string, infer AfterImplClose extends string]
+              ? Trim<AfterImplClose> extends `(${infer RealAfterLParen}`
+                ? ParseFnTail<Trim<Name>, SplitTopCommas<ImplParamsStr>, RealAfterLParen, Deps, TMap, Exports, GenNames>
                 : Exports & { readonly $types: TMap }
-              : ParseDecls<Rest1, Deps, TMap, Exports, GenNames>
+              : Exports & { readonly $types: TMap }
+            : Exports & { readonly $types: TMap }
+          : HasNoIdentBreak<Trim<RawHead>> extends true
+            ? ParseFnTail<Trim<RawHead>, [], AfterLParen, Deps, TMap, Exports, GenNames>
+            : Exports & { readonly $types: TMap }
+        : Exports & { readonly $types: TMap }
+    : C extends `law ${infer LawAfter}`
+      ? Trim<LawAfter> extends `${infer RawLawHead}(${infer AfterLawLParen}`
+        ? (
+            RawLawHead extends `${infer LName}{${string}`
+              ? HasNoIdentBreak<Trim<LName>> extends true
+                ? (LawAfter extends `${LName}{${infer FullAfterImpl}` ? SkipBraceBlock<FullAfterImpl> : never) extends [string, infer AfterImplClose extends string]
+                  ? Trim<AfterImplClose> extends `(${infer RealAfterLParen}`
+                    ? TakeParenBlock<RealAfterLParen>
+                    : never
+                  : never
+                : never
+              : TakeParenBlock<AfterLawLParen>
+          ) extends [string, infer AfterParams extends string]
+          ? AfterParams extends `${string}{${infer AfterBrace1}`
+            ? SkipBraceBlock<AfterBrace1> extends [string, infer Rest1 extends string]
+              ? Trim<Rest1> extends `{${infer AfterBrace2}`
+                ? SkipBraceBlock<AfterBrace2> extends [string, infer Rest2 extends string]
+                  ? ParseDecls<Rest2, Deps, TMap, Exports, GenNames>
+                  : Exports & { readonly $types: TMap }
+                : ParseDecls<Rest1, Deps, TMap, Exports, GenNames>
+              : Exports & { readonly $types: TMap }
             : Exports & { readonly $types: TMap }
           : Exports & { readonly $types: TMap }
         : Exports & { readonly $types: TMap }
