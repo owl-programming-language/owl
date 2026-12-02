@@ -94,11 +94,17 @@ const GO_KEYWORDS = new Set([
 
 export type GoIntMode = "fixed" | "big";
 
+export interface GoSymbolOrigin {
+  readonly declLabel: string;
+  readonly sourceName?: string;
+}
+
 export interface GenerateGoOptions {
   readonly packageName?: string;
   readonly sourceName?: string;
   readonly fileSlug?: string;
   readonly externalSamePkgNames?: ReadonlySet<string>;
+  readonly externalSamePkgGoSymbols?: ReadonlyMap<string, GoSymbolOrigin>;
   readonly intMode?: GoIntMode;
 }
 
@@ -1984,6 +1990,92 @@ function collectTermDependencies(
   }
 }
 
+function describeGlobalDecl(entry: GlobalEntry): string {
+  switch (entry.tag) {
+    case "TypeAlias":
+      return `type ${entry.name}`;
+    case "Enum":
+      return `enum ${entry.name}`;
+    case "Fn":
+      return `fn ${entry.name}`;
+    case "Law":
+      return `law ${entry.name}`;
+  }
+}
+
+function formatGoSymbolOrigin(origin: GoSymbolOrigin): string {
+  return origin.sourceName ? `'${origin.declLabel}' (${origin.sourceName})` : `'${origin.declLabel}'`;
+}
+
+function extractEmittedTopLevelGoSymbols(
+  lines: ReadonlyArray<string>,
+  entry: GlobalEntry,
+): Array<{ readonly symbol: string; readonly declLabel: string }> {
+  const out: Array<{ readonly symbol: string; readonly declLabel: string }> = [];
+  const baseDeclLabel = describeGlobalDecl(entry);
+  const enumGoName = entry.tag === "Enum" ? toGoExportedName(entry.name) : "";
+  const variantSymbols = new Map<string, string>();
+  if (entry.tag === "Enum") {
+    for (const v of entry.variants) {
+      const vGo = `${enumGoName}${toGoExportedName(v.name)}`;
+      const vLabel = `enum ${entry.name} (variant ${v.name})`;
+      if (!variantSymbols.has(vGo)) variantSymbols.set(vGo, vLabel);
+      if (!variantSymbols.has(`New${vGo}`)) variantSymbols.set(`New${vGo}`, vLabel);
+    }
+  }
+
+  for (const line of lines) {
+    const m = /^(?:type|func)\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(line);
+    if (!m) continue;
+    const symbol = m[1]!;
+    let declLabel = baseDeclLabel;
+    if (entry.tag === "Enum" && symbol !== enumGoName) {
+      declLabel = variantSymbols.get(symbol) ?? baseDeclLabel;
+    }
+    out.push({ symbol, declLabel });
+  }
+  return out;
+}
+
+function isDeclErasedForGo(
+  entry: GlobalEntry,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): boolean {
+  if (entry.tag === "Law") {
+    return true;
+  }
+  if (entry.tag === "Enum") {
+    return entry.sortLevel === 0;
+  }
+  if (entry.tag === "TypeAlias") {
+    const env: Value[] = [];
+    let bodyCore = entry.fullTerm;
+    let idx = 0;
+    while (bodyCore && bodyCore.tag === "Lam") {
+      if (bodyCore.domain.tag === "Sort") {
+        env.push(makeNeutralVar(idx, bodyCore.name, { tag: "VSort", level: 1 }));
+      } else {
+        const pTy = evalCore(env, globals, bodyCore.domain);
+        env.push(makeNeutralVar(idx, bodyCore.name, pTy));
+      }
+      bodyCore = bodyCore.body;
+      idx += 1;
+    }
+    const val = bodyCore ? evalCore(env, globals, bodyCore) : entry.value;
+    return val.tag === "VSort";
+  }
+  const fnGlobals = entry.moduleGlobals ?? globals;
+  const env: Value[] = [];
+  for (let i = 0; i < entry.params.length; i++) {
+    const p = entry.params[i]!;
+    const domVal = evalCore(env, fnGlobals, p.ty);
+    env.push(makeNeutralVar(i, p.name, domVal));
+  }
+  const retVal = evalCore(env, fnGlobals, entry.retType);
+  return retVal.tag === "VSort" || isErasedValue(retVal, enumDefs);
+}
+
 interface CollectedDecls {
   readonly globals: Map<string, GlobalEntry>;
   readonly enumDefs: Map<string, GlobalEnumDef>;
@@ -1997,6 +2089,7 @@ function collectMergedProgramDecls(
 ): CollectedDecls {
   const mergedGlobals = new Map<string, GlobalEntry>();
   const mergedEnums = new Map<string, GlobalEnumDef>();
+  const allLocalEntries = new Map<string, { readonly entry: GlobalEntry; readonly prog: CheckedProgram }>();
   const seenCanon = new Set<string>();
   const emitOrder: string[] = [];
   const laws: Array<{ readonly name: string; readonly signature: string }> = [];
@@ -2014,6 +2107,7 @@ function collectMergedProgramDecls(
       }
     }
 
+    const progLocalSet = new Set<string>();
     const reachable = new Set<string>();
     const visitedBodies = new Set<string>();
     for (const name of prog.declOrder) {
@@ -2026,6 +2120,21 @@ function collectMergedProgramDecls(
         });
         continue;
       }
+      const prevLocal = allLocalEntries.get(entry.name);
+      if (prevLocal) {
+        if (
+          !isDeclErasedForGo(prevLocal.entry, prevLocal.prog.globals, prevLocal.prog.enumDefs) &&
+          !isDeclErasedForGo(entry, prog.globals, prog.enumDefs)
+        ) {
+          throw new OwlError(
+            "Codegen",
+            `Go symbol collision: '${describeGlobalDecl(entry)}' is declared in multiple inline Owl regions of the same Go file.`,
+          );
+        }
+      } else {
+        allLocalEntries.set(entry.name, { entry, prog });
+      }
+      progLocalSet.add(entry.name);
       reachable.add(entry.name);
       if (entry.tag === "TypeAlias") {
         collectTermDependencies(entry.fullTerm, prog.globals, prog.enumDefs, reachable, visitedBodies);
@@ -2066,7 +2175,10 @@ function collectMergedProgramDecls(
       if (canonName === "Nat" || canonName === "Int" || canonName === "Bool" || canonName === "String" || canonName === "Unit") {
         continue;
       }
-      if (externalSamePkgNames.has(canonName) || seenCanon.has(canonName)) {
+      if (seenCanon.has(canonName)) {
+        continue;
+      }
+      if (!progLocalSet.has(canonName) && externalSamePkgNames.has(canonName)) {
         continue;
       }
       const entry = mergedGlobals.get(canonName);
@@ -2126,14 +2238,24 @@ function emitTypeAliasGo(
 
   if (val.tag === "VRecordType") {
     const structFields: Array<{ readonly origName: string; readonly goField: string; readonly goTy: string; readonly isProp: boolean; readonly tyCore: CoreTerm }> = [];
+    const seenGoFields = new Map<string, string>();
     const fEnv = [...val.env];
     for (let i = 0; i < val.fields.length; i++) {
       const f = val.fields[i]!;
       const fVal = evalCore(fEnv, val.globals, f.ty);
       if (!f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
+        const goField = toGoExportedName(f.name);
+        const prevField = seenGoFields.get(goField);
+        if (prevField !== undefined) {
+          throw new OwlError(
+            "Codegen",
+            `Go struct field collision in 'type ${entry.name}': fields '${prevField}' and '${f.name}' both compile to Go field '${goField}'.`,
+          );
+        }
+        seenGoFields.set(goField, f.name);
         structFields.push({
           origName: f.name,
-          goField: toGoExportedName(f.name),
+          goField,
           goTy: renderValueToGoType(fVal, localTypeNames, emittedDecls, enumDefs, fEnv.length, stateForRefinement.intMode),
           isProp: false,
           tyCore: f.ty,
@@ -2258,6 +2380,7 @@ function emitEnumGo(
     const vGoName = `${goName}${toGoExportedName(v.name)}`;
     const curEnv = [...enumEnv];
     const runtimeFields: Array<{ readonly origName: string; readonly goField: string; readonly goParam: string; readonly goTy: string }> = [];
+    const seenGoFields = new Map<string, string>();
     const usedFieldParams = new Set<string>();
     const vFieldSlots: CompileScopeSlot[] = [];
 
@@ -2276,6 +2399,14 @@ function emitEnumGo(
       if (!f.implicit && !f.isProp && fVal.tag !== "VEqType" && fVal.tag !== "VSort") {
         const goTy = renderCoreToGoType(f.ty, curEnv, localTypeNames, emittedDecls, globals, enumDefs, intMode);
         const goField = toGoExportedName(f.name);
+        const prevField = seenGoFields.get(goField);
+        if (prevField !== undefined) {
+          throw new OwlError(
+            "Codegen",
+            `Go struct field collision in 'enum ${ed.name}' variant '${v.name}': fields '${prevField}' and '${f.name}' both compile to Go field '${goField}'.`,
+          );
+        }
+        seenGoFields.set(goField, f.name);
         const goParam = makeFreshLocal(f.name, usedFieldParams, new Set());
         runtimeFields.push({ origName: f.name, goField, goParam, goTy });
         const nv = makeNeutralVar(curEnv.length, f.name, fVal);
@@ -2923,12 +3054,14 @@ export function generateGoFromPrograms(
     new Set(),
   );
 
+  const claimedGoSymbols = new Map<string, GoSymbolOrigin>(options?.externalSamePkgGoSymbols);
   const declChunks: string[][] = [];
   for (const canonName of collected.emitOrder) {
     const entry = collected.globals.get(canonName);
     if (!entry) continue;
+    let lines: string[] = [];
     if (entry.tag === "TypeAlias") {
-      const lines = emitTypeAliasGo(
+      lines = emitTypeAliasGo(
         entry,
         emittedDecls,
         collected.globals,
@@ -2936,9 +3069,8 @@ export function generateGoFromPrograms(
         reservedGlobals,
         refCheckState,
       );
-      if (lines.length > 0) declChunks.push(lines);
     } else if (entry.tag === "Enum") {
-      const lines = emitEnumGo(
+      lines = emitEnumGo(
         entry,
         emittedDecls,
         collected.globals,
@@ -2948,9 +3080,8 @@ export function generateGoFromPrograms(
         reservedGlobals,
         sharedFlags,
       );
-      if (lines.length > 0) declChunks.push(lines);
     } else if (entry.tag === "Fn") {
-      const lines = emitFnGo(
+      lines = emitFnGo(
         entry,
         emittedDecls,
         reservedGlobals,
@@ -2959,8 +3090,23 @@ export function generateGoFromPrograms(
         intMode,
         sharedFlags,
       );
-      if (lines.length > 0) declChunks.push(lines);
     }
+    if (lines.length === 0) continue;
+    for (const { symbol, declLabel } of extractEmittedTopLevelGoSymbols(lines, entry)) {
+      const currentOrigin: GoSymbolOrigin = {
+        declLabel,
+        ...(options?.sourceName ? { sourceName: options.sourceName } : {}),
+      };
+      const existing = claimedGoSymbols.get(symbol);
+      if (existing) {
+        throw new OwlError(
+          "Codegen",
+          `Go symbol collision in package '${pkgName}': Go identifier '${symbol}' is generated by both ${formatGoSymbolOrigin(existing)} and ${formatGoSymbolOrigin(currentOrigin)}. Rename one of the declarations before casting to Go.`,
+        );
+      }
+      claimedGoSymbols.set(symbol, currentOrigin);
+    }
+    declChunks.push(lines);
   }
 
   mergeFlags(sharedFlags, refCheckState);
@@ -3355,41 +3501,163 @@ export function generateHooGo(meta: OwlModuleMeta, options?: GenerateGoOptions):
   });
 }
 
-function collectSiblingHooPackageSymbols(
-  dir: string,
-  excludeAbsPath: string | null,
-  sourceOverrides?: ReadonlyMap<string, string>,
-): Set<string> {
-  const names = new Set<string>();
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(dir).filter((f) => f.endsWith(".hoo")).sort();
-  } catch {
-    return names;
+interface SiblingHooPackageInfo {
+  readonly owlNames: Set<string>;
+  readonly goSymbols: Map<string, GoSymbolOrigin>;
+}
+
+function collectLocalProgramGoSymbols(
+  prog: CheckedProgram,
+  sourceName: string,
+  fileSlug: string,
+  intMode: GoIntMode,
+): Map<string, GoSymbolOrigin> {
+  const out = new Map<string, GoSymbolOrigin>();
+  const emittedDecls = new Set<string>();
+  for (const v of prog.globals.values()) {
+    if (v.tag !== "Law") {
+      emittedDecls.add(v.name);
+    }
+  }
+  const reservedGlobals = new Set<string>();
+  const sharedFlags = createEmptySharedFlags();
+  const refCheckState = createEmitState(
+    fileSlug,
+    intMode,
+    prog.globals,
+    prog.enumDefs,
+    emittedDecls,
+    reservedGlobals,
+    new Set(),
+  );
+
+  for (const name of prog.declOrder) {
+    const entry = prog.globals.get(name);
+    if (!entry || entry.tag === "Law") continue;
+    let lines: string[] = [];
+    if (entry.tag === "TypeAlias") {
+      lines = emitTypeAliasGo(
+        entry,
+        emittedDecls,
+        prog.globals,
+        prog.enumDefs,
+        reservedGlobals,
+        refCheckState,
+      );
+    } else if (entry.tag === "Enum") {
+      lines = emitEnumGo(
+        entry,
+        emittedDecls,
+        prog.globals,
+        prog.enumDefs,
+        fileSlug,
+        intMode,
+        reservedGlobals,
+        sharedFlags,
+      );
+    } else if (entry.tag === "Fn") {
+      lines = emitFnGo(
+        entry,
+        emittedDecls,
+        reservedGlobals,
+        prog.enumDefs,
+        fileSlug,
+        intMode,
+        sharedFlags,
+      );
+    }
+    if (lines.length === 0) continue;
+    for (const { symbol, declLabel } of extractEmittedTopLevelGoSymbols(lines, entry)) {
+      if (!out.has(symbol)) {
+        out.set(symbol, { declLabel, sourceName });
+      }
+    }
   }
 
-  for (const file of entries) {
-    const abs = path.resolve(dir, file);
-    if (excludeAbsPath && abs === path.resolve(excludeAbsPath)) {
+  return out;
+}
+
+function collectSiblingHooPackageInfo(
+  dir: string,
+  excludeAbsPath: string | null,
+  targetPkgName: string,
+  options?: {
+    readonly sourceOverrides?: ReadonlyMap<string, string>;
+    readonly explicitPackageName?: string;
+    readonly intModeOverride?: GoIntMode;
+    readonly siblingHooFiles?: ReadonlyArray<string>;
+  },
+): SiblingHooPackageInfo {
+  const owlNames = new Set<string>();
+  const goSymbols = new Map<string, GoSymbolOrigin>();
+  const resolvedDir = path.resolve(dir);
+  const resolvedExclude = excludeAbsPath ? path.resolve(excludeAbsPath) : null;
+  const explicitSiblingSet = new Set(
+    (options?.siblingHooFiles ?? []).map((p) => path.resolve(p)),
+  );
+  const candidateFiles = new Set<string>();
+  try {
+    for (const f of fs.readdirSync(resolvedDir)) {
+      if (f.endsWith(".hoo")) {
+        candidateFiles.add(path.resolve(resolvedDir, f));
+      }
+    }
+  } catch {
+    if (explicitSiblingSet.size === 0) {
+      return { owlNames, goSymbols };
+    }
+  }
+  for (const abs of explicitSiblingSet) {
+    if (path.dirname(abs) === resolvedDir && abs.endsWith(".hoo")) {
+      candidateFiles.add(abs);
+    }
+  }
+
+  for (const abs of [...candidateFiles].sort()) {
+    if (resolvedExclude && abs === resolvedExclude) {
       continue;
     }
-    const src = sourceOverrides?.get(abs) ?? fs.readFileSync(abs, "utf8");
-    if (!shouldAutoSyncHooGo(abs, src)) {
+    let src: string;
+    try {
+      src = options?.sourceOverrides?.get(abs) ?? fs.readFileSync(abs, "utf8");
+    } catch {
+      continue;
+    }
+    if (!explicitSiblingSet.has(abs) && !shouldAutoSyncHooGo(abs, src)) {
+      continue;
+    }
+    const siblingPkg = resolveGoPackageName(abs, src, options?.explicitPackageName);
+    if (siblingPkg !== targetPkgName) {
       continue;
     }
     try {
-      const meta = loadHooModule(abs, sourceOverrides ? { sourceOverrides } : undefined);
+      const meta = loadHooModule(
+        abs,
+        options?.sourceOverrides ? { sourceOverrides: options.sourceOverrides } : undefined,
+      );
       for (const name of meta.checked.declOrder) {
         const entry = meta.checked.globals.get(name);
         if (entry && entry.tag !== "Law") {
-          names.add(entry.name);
+          owlNames.add(entry.name);
+        }
+      }
+      const siblingIntMode = resolveGoIntMode(src, options?.intModeOverride);
+      const localGoSyms = collectLocalProgramGoSymbols(
+        meta.checked,
+        path.basename(abs),
+        sanitizeFileSlug(abs),
+        siblingIntMode,
+      );
+      for (const [sym, origin] of localGoSyms) {
+        if (!goSymbols.has(sym)) {
+          goSymbols.set(sym, origin);
         }
       }
     } catch {
       // Ignore broken sibling during partial edit
     }
   }
-  return names;
+  return { owlNames, goSymbols };
 }
 
 export function compileHooFileToGo(
@@ -3398,6 +3666,7 @@ export function compileHooFileToGo(
     readonly packageName?: string;
     readonly sourceOverrides?: ReadonlyMap<string, string>;
     readonly intMode?: GoIntMode;
+    readonly siblingHooFiles?: ReadonlyArray<string>;
   },
 ): HooToGoCompileResult {
   const absPath = path.resolve(hooFilePath);
@@ -3408,16 +3677,18 @@ export function compileHooFileToGo(
     absPath,
     options?.sourceOverrides ? { sourceOverrides: options.sourceOverrides } : undefined,
   );
-  const externalSamePkgNames = collectSiblingHooPackageSymbols(
-    path.dirname(absPath),
-    absPath,
-    options?.sourceOverrides,
-  );
+  const siblingInfo = collectSiblingHooPackageInfo(path.dirname(absPath), absPath, pkgName, {
+    ...(options?.sourceOverrides ? { sourceOverrides: options.sourceOverrides } : {}),
+    ...(options?.packageName !== undefined ? { explicitPackageName: options.packageName } : {}),
+    ...(options?.intMode !== undefined ? { intModeOverride: options.intMode } : {}),
+    ...(options?.siblingHooFiles ? { siblingHooFiles: options.siblingHooFiles } : {}),
+  });
   const goCode = generateHooGo(meta, {
     packageName: pkgName,
     sourceName: path.basename(absPath),
     fileSlug: sanitizeFileSlug(absPath),
-    externalSamePkgNames,
+    externalSamePkgNames: siblingInfo.owlNames,
+    externalSamePkgGoSymbols: siblingInfo.goSymbols,
     intMode,
   });
   return {
@@ -3526,6 +3797,7 @@ export function compileGoInlineFileToGo(
     readonly packageName?: string;
     readonly sourceOverrides?: ReadonlyMap<string, string>;
     readonly intMode?: GoIntMode;
+    readonly siblingHooFiles?: ReadonlyArray<string>;
   },
 ): GoInlineCompileResult {
   const absPath = path.resolve(goFilePath);
@@ -3537,17 +3809,19 @@ export function compileGoInlineFileToGo(
     `${regions.map((r) => r.code).join("\n")}\n${goSource}`,
     options?.intMode,
   );
-  const externalSamePkgNames = collectSiblingHooPackageSymbols(
-    baseDir,
-    null,
-    options?.sourceOverrides,
-  );
+  const siblingInfo = collectSiblingHooPackageInfo(baseDir, null, pkgName, {
+    ...(options?.sourceOverrides ? { sourceOverrides: options.sourceOverrides } : {}),
+    ...(options?.packageName !== undefined ? { explicitPackageName: options.packageName } : {}),
+    ...(options?.intMode !== undefined ? { intModeOverride: options.intMode } : {}),
+    ...(options?.siblingHooFiles ? { siblingHooFiles: options.siblingHooFiles } : {}),
+  });
 
   const goCode = generateGoFromPrograms(programs, {
     packageName: pkgName,
     sourceName: path.basename(absPath),
     fileSlug: sanitizeFileSlug(absPath),
-    externalSamePkgNames,
+    externalSamePkgNames: siblingInfo.owlNames,
+    externalSamePkgGoSymbols: siblingInfo.goSymbols,
     intMode,
   });
 

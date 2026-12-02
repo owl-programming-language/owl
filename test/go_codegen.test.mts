@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { analyzeHoo, findHoverAtOffset } from "../src/analysis.mts";
 import {
+  OwlError,
   compileHooFileToGo,
   generateGoFromPrograms,
   inspectHoo,
@@ -230,5 +232,170 @@ test("MR !264 dual-mode Go package generates consistent conflict-free Go code", 
       encoding: "utf8",
     });
     assert.equal(goTest.status, 0, goTest.stderr || goTest.stdout);
+  }
+});
+
+test("Go codegen rejects intra-module exported symbol collision (enum FixedPolicy vs fn fixedPolicy)", () => {
+  const checked = inspectHoo(`
+    enum FixedPolicy { Charged(points: Nat), Free, Prepaid }
+    fn fixedPolicy(alreadyPaid: Bool, enabled: Bool, price: Nat) -> FixedPolicy {
+      if alreadyPaid { FixedPolicy.Prepaid } else {
+        if enabled { FixedPolicy.Charged(price) } else { FixedPolicy.Free }
+      }
+    }
+  `);
+  assert.throws(
+    () =>
+      generateGoFromPrograms([checked], {
+        packageName: "charging",
+        sourceName: "Charging.hoo",
+      }),
+    (err: unknown) =>
+      err instanceof OwlError &&
+      err.phase === "Codegen" &&
+      err.message.includes("FixedPolicy") &&
+      err.message.includes("enum FixedPolicy") &&
+      err.message.includes("fn fixedPolicy"),
+  );
+});
+
+test("Go codegen detects derived variant, proof-helper, and struct-field collisions", () => {
+  const variantCollision = inspectHoo(`
+    enum Policy { Fixed }
+    fn policyFixed() -> Nat { 0n }
+  `);
+  assert.throws(
+    () => generateGoFromPrograms([variantCollision], { packageName: "billing" }),
+    (err: unknown) =>
+      err instanceof OwlError &&
+      err.phase === "Codegen" &&
+      err.message.includes("PolicyFixed") &&
+      err.message.includes("enum Policy (variant Fixed)") &&
+      err.message.includes("fn policyFixed"),
+  );
+
+  const proofHelperCollision = inspectHoo(`
+    fn settle(x: Nat, prf: x >= 1n) -> Nat { x }
+    fn checkSettle(x: Nat) -> Bool { x >= 1n }
+  `);
+  assert.throws(
+    () => generateGoFromPrograms([proofHelperCollision], { packageName: "billing" }),
+    (err: unknown) =>
+      err instanceof OwlError &&
+      err.phase === "Codegen" &&
+      err.message.includes("CheckSettle") &&
+      err.message.includes("fn settle") &&
+      err.message.includes("fn checkSettle"),
+  );
+
+  const fieldCollision = inspectHoo(`
+    type BadPair = { value: Nat, Value: Nat }
+  `);
+  assert.throws(
+    () => generateGoFromPrograms([fieldCollision], { packageName: "billing" }),
+    (err: unknown) =>
+      err instanceof OwlError &&
+      err.phase === "Codegen" &&
+      err.message.includes("Value") &&
+      err.message.includes("BadPair"),
+  );
+});
+
+test("Go codegen does not false-positive when Prop inductive shares Go exported name with fn", () => {
+  const checked = inspectHoo(`
+    inductive MyLe(a: Nat, b: Nat) : Prop {
+      Base(prf: a == b),
+    }
+    fn myLe(a: Nat, b: Nat) -> Bool { a == b }
+  `);
+  const goCode = generateGoFromPrograms([checked], { packageName: "props" });
+  assert.match(goCode, /^func MyLe\(a uint64, b uint64\) bool/m);
+});
+
+test("clean-dir multi-file Go package cast deduplicates imports regardless of order and catches cross-file collisions", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "owl-go-pkg-test-"));
+  try {
+    fs.writeFileSync(path.join(tmpDir, "go.mod"), "module example.com/owltest\n\ngo 1.22\n", "utf8");
+    fs.writeFileSync(
+      path.join(tmpDir, "Zeta.hoo"),
+      [
+        "//go:package billing",
+        "type SharedCap = { limit: Nat }",
+        "fn clampCap(x: Nat, c: SharedCap) -> Nat {",
+        "  if x <= c.limit { x } else { c.limit }",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "Alpha.hoo"),
+      [
+        "//go:package billing",
+        'import { SharedCap, clampCap } from "./Zeta.hoo"',
+        "fn applyAlpha(x: Nat) -> Nat {",
+        "  clampCap(x, { limit: 10n })",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const cliPath = path.resolve("src/cli.mts");
+    const firstCast = spawnSync(process.execPath, [cliPath, "cast", "--go", tmpDir], {
+      encoding: "utf8",
+    });
+    assert.equal(firstCast.status, 0, firstCast.stderr || firstCast.stdout);
+
+    const checkCast = spawnSync(process.execPath, [cliPath, "cast", "--go", "--check", tmpDir], {
+      encoding: "utf8",
+    });
+    assert.equal(checkCast.status, 0, checkCast.stderr || checkCast.stdout);
+
+    const alphaGo = fs.readFileSync(path.join(tmpDir, "Alpha_hoo.gen.go"), "utf8");
+    assert.doesNotMatch(alphaGo, /^type SharedCap\b/m);
+    assert.doesNotMatch(alphaGo, /^func ClampCap\b/m);
+    assert.match(alphaGo, /^func ApplyAlpha\b/m);
+
+    const goVersion = spawnSync("go", ["version"], { encoding: "utf8" });
+    if (goVersion.status === 0) {
+      const goBuild = spawnSync("go", ["build", "./..."], {
+        cwd: tmpDir,
+        encoding: "utf8",
+      });
+      assert.equal(goBuild.status, 0, goBuild.stderr || goBuild.stdout);
+    }
+
+    // Cross-file collision with different Owl casing mapping to same Go symbol
+    fs.writeFileSync(
+      path.join(tmpDir, "Conflict.hoo"),
+      ["//go:package billing", "fn sharedCap() -> Nat { 0n }", ""].join("\n"),
+      "utf8",
+    );
+    const caseCollision = spawnSync(process.execPath, [cliPath, "cast", "--go", tmpDir], {
+      encoding: "utf8",
+    });
+    assert.notEqual(caseCollision.status, 0);
+    const caseOut = `${caseCollision.stdout}\n${caseCollision.stderr}`;
+    assert.match(caseOut, /'SharedCap'/);
+    assert.match(caseOut, /'type SharedCap' \(Zeta\.hoo\)/);
+    assert.match(caseOut, /'fn sharedCap' \(Conflict\.hoo\)/);
+
+    // Cross-file collision with identical Owl declaration name without import
+    fs.writeFileSync(
+      path.join(tmpDir, "Conflict.hoo"),
+      ["//go:package billing", "fn applyAlpha() -> Nat { 1n }", ""].join("\n"),
+      "utf8",
+    );
+    const sameNameCollision = spawnSync(process.execPath, [cliPath, "cast", "--go", tmpDir], {
+      encoding: "utf8",
+    });
+    assert.notEqual(sameNameCollision.status, 0);
+    const sameNameOut = `${sameNameCollision.stdout}\n${sameNameCollision.stderr}`;
+    assert.match(sameNameOut, /'ApplyAlpha'/);
+    assert.match(sameNameOut, /'fn applyAlpha' \(Alpha\.hoo\)/);
+    assert.match(sameNameOut, /'fn applyAlpha' \(Conflict\.hoo\)/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

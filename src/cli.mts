@@ -374,15 +374,17 @@ function handleCast(rawArgs: ReadonlyArray<string>): void {
 
   if (emitGo) {
     const inlineStubs = new Map<string, string>();
-    for (const hooPath of files.hooFiles) {
+    const goHooFiles = files.hooFiles.filter((hooPath) => {
       const src = fs.readFileSync(hooPath, "utf8");
-      if (!explicitHooSet.has(hooPath) && !shouldAutoSyncHooGo(hooPath, src)) {
-        continue;
-      }
+      return explicitHooSet.has(hooPath) || shouldAutoSyncHooGo(hooPath, src);
+    });
+    for (const hooPath of goHooFiles) {
+      const src = fs.readFileSync(hooPath, "utf8");
       const intMode = resolveGoIntMode(src, goIntOverride);
       const res = compileHooFileToGo(hooPath, {
         ...(goPkgOverride ? { packageName: goPkgOverride } : {}),
         intMode,
+        siblingHooFiles: goHooFiles,
       });
       pelletCount += syncPelletFile(res.outPath, res.goCode, checkOnly, stale, "Cast pellet:");
     }
@@ -393,6 +395,7 @@ function handleCast(rawArgs: ReadonlyArray<string>): void {
       const res = compileGoInlineFileToGo(goPath, {
         ...(goPkgOverride ? { packageName: goPkgOverride } : {}),
         ...(goIntOverride !== undefined ? { intMode: goIntOverride } : {}),
+        siblingHooFiles: goHooFiles,
       });
       pelletCount += syncPelletFile(res.outPath, res.goCode, checkOnly, stale, "Cast pellet:");
       if (res.needsInlineStub && res.inlineStubPath && res.inlineStubCode) {

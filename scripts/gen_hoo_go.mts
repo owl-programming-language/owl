@@ -111,10 +111,10 @@ if (parsed.inputs.length > 0) {
 const pendingWrites = new Map<string, string>();
 
 for (const hooPath of explicitHooFiles) {
-  const res = compileHooFileToGo(
-    hooPath,
-    parsed.packageName !== undefined ? { packageName: parsed.packageName } : undefined,
-  );
+  const res = compileHooFileToGo(hooPath, {
+    ...(parsed.packageName !== undefined ? { packageName: parsed.packageName } : {}),
+    siblingHooFiles: explicitHooFiles,
+  });
   pendingWrites.set(res.outPath, res.goCode);
 }
 
@@ -123,10 +123,10 @@ for (const goPath of goFiles) {
   if (extractHooRegions(src, { language: "go" }).length === 0) {
     continue;
   }
-  const res = compileGoInlineFileToGo(
-    goPath,
-    parsed.packageName !== undefined ? { packageName: parsed.packageName } : undefined,
-  );
+  const res = compileGoInlineFileToGo(goPath, {
+    ...(parsed.packageName !== undefined ? { packageName: parsed.packageName } : {}),
+    siblingHooFiles: explicitHooFiles,
+  });
   pendingWrites.set(res.outPath, res.goCode);
   if (res.needsInlineStub && res.inlineStubPath && res.inlineStubCode) {
     pendingWrites.set(res.inlineStubPath, res.inlineStubCode);

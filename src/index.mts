@@ -21,6 +21,7 @@ import {
   type GenerateGoOptions,
   type GoInlineCompileResult,
   type GoIntMode,
+  type GoSymbolOrigin,
   type HooToGoCompileResult,
 } from "./go_gen.mts";
 import {
@@ -90,6 +91,7 @@ export {
   type GenerateLeanOptions,
   type GoInlineCompileResult,
   type GoIntMode,
+  type GoSymbolOrigin,
   type HooModule,
   type HooToGoCompileResult,
   type HooToLeanResult,
