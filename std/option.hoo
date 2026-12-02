@@ -1,0 +1,82 @@
+// Verified Option(T) module in @owl/std
+
+inductive Option(T: Type) {
+  None,
+  Some(value: T),
+}
+
+fn isSome{T: Type}(opt: Option(T)) -> Bool {
+  match opt {
+    case None => false,
+    case Some(_) => true,
+  }
+}
+
+fn isNone{T: Type}(opt: Option(T)) -> Bool {
+  match opt {
+    case None => true,
+    case Some(_) => false,
+  }
+}
+
+fn unwrapOr{T: Type}(opt: Option(T), fallback: T) -> T {
+  match opt {
+    case None => fallback,
+    case Some(v) => v,
+  }
+}
+
+fn unwrapSome{T: Type}(opt: Option(T), prf: isSome(opt)) -> T {
+  match opt {
+    case None => absurd(prf),
+    case Some(v) => v,
+  }
+}
+
+fn mapOption{A: Type, B: Type}(opt: Option(A), f: A -> B) -> Option(B) {
+  match opt {
+    case None => Option.None,
+    case Some(v) => Option.Some(f(v)),
+  }
+}
+
+fn andThenOption{A: Type, B: Type}(opt: Option(A), f: A -> Option(B)) -> Option(B) {
+  match opt {
+    case None => Option.None,
+    case Some(v) => f(v),
+  }
+}
+
+law unwrapOr_some{T: Type}(v: T, fallback: T) : unwrapOr(Option.Some(v), fallback) === v {
+  refl
+}
+
+law unwrapOr_none{T: Type}(fallback: T) : unwrapOr(Option(T).None, fallback) === fallback {
+  refl
+}
+
+law mapOption_id{T: Type}(opt: Option(T)) : mapOption(opt, x => x) === opt {
+  match opt {
+    case None => refl,
+    case Some(_) => refl,
+  }
+}
+
+law mapOption_comp{A: Type, B: Type, C: Type}(opt: Option(A), f: A -> B, g: B -> C)
+  : mapOption(mapOption(opt, f), g) === mapOption(opt, x => g(f(x))) {
+  match opt {
+    case None => refl,
+    case Some(_) => refl,
+  }
+}
+
+law andThenOption_assoc{A: Type, B: Type, C: Type}(
+  opt: Option(A),
+  f: A -> Option(B),
+  g: B -> Option(C)
+) : andThenOption(andThenOption(opt, f), g) === andThenOption(opt, x => andThenOption(f(x), g)) {
+  match opt {
+    case None => refl,
+    case Some(_) => refl,
+  }
+}

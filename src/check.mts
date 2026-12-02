@@ -884,7 +884,12 @@ function mentionsInductive(enumName: string, term: CoreTerm): boolean {
     case "EnumVal":
       return term.enumName === enumName || (term.typeArgs?.some((a) => mentionsInductive(enumName, a)) ?? false) || term.fields.some((f) => mentionsInductive(enumName, f.val));
     case "Match":
-      return term.enumName === enumName || mentionsInductive(enumName, term.scrutinee) || term.cases.some((c) => mentionsInductive(enumName, c.body));
+      return (
+        term.enumName === enumName ||
+        (term.typeArgs?.some((a) => mentionsInductive(enumName, a)) ?? false) ||
+        mentionsInductive(enumName, term.scrutinee) ||
+        term.cases.some((c) => mentionsInductive(enumName, c.body))
+      );
     case "Unary":
       return mentionsInductive(enumName, term.expr);
     case "Bin":
@@ -991,8 +996,11 @@ function mentionsMetaVar(val: Value, metaLevels: ReadonlySet<number>): boolean {
     case "VLam":
     case "VRecFn":
       return false;
-    case "VPi":
-      return mentionsMetaVar(val.domain, metaLevels);
+    case "VPi": {
+      if (mentionsMetaVar(val.domain, metaLevels)) return true;
+      const dummy = makeNeutralVar(-1, "_", val.domain);
+      return mentionsMetaVar(applyClosure(val.codomain, dummy), metaLevels);
+    }
     case "VRecordType":
       return val.fields.some((f) => mentionsMetaVar(f.ty, metaLevels));
     case "VRecord":
@@ -1041,8 +1049,11 @@ function mentionsLevelAtOrAbove(val: Value, minLevel: number): boolean {
       return val.typeArgs.some((a) => mentionsLevelAtOrAbove(a, minLevel));
     case "VRecordType":
       return val.fields.some((f) => mentionsLevelAtOrAbove(f.ty, minLevel));
-    case "VPi":
-      return mentionsLevelAtOrAbove(val.domain, minLevel);
+    case "VPi": {
+      if (mentionsLevelAtOrAbove(val.domain, minLevel)) return true;
+      const dummy = makeNeutralVar(-1, "_", val.domain);
+      return mentionsLevelAtOrAbove(applyClosure(val.codomain, dummy), minLevel);
+    }
     case "VEqType":
       return (
         mentionsLevelAtOrAbove(val.ty, minLevel) ||
@@ -1788,6 +1799,7 @@ function checkMatch(
     term: {
       tag: "Match",
       enumName,
+      ...(enumTypeArgs.length > 0 ? { typeArgs: enumTypeArgs.map((a) => quote(ctx.env.length, a)) } : {}),
       scrutinee: scrut.term,
       cases: coreCases,
     },

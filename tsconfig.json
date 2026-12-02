@@ -16,6 +16,7 @@
   "include": [
     "src/**/*.mts",
     "scripts/**/*.mts",
+    "std/**/*.d.hoo.ts",
     "examples/**/*.mts",
     "examples/**/*.d.hoo.ts",
     "test/**/*.mts",

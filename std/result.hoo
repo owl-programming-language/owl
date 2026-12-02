@@ -1,0 +1,80 @@
+// Verified Result(T, E) module in @owl/std
+
+inductive Result(T: Type, E: Type) {
+  Ok(value: T),
+  Err(error: E),
+}
+
+fn isOk{T: Type, E: Type}(res: Result(T, E)) -> Bool {
+  match res {
+    case Ok(_) => true,
+    case Err(_) => false,
+  }
+}
+
+fn isErr{T: Type, E: Type}(res: Result(T, E)) -> Bool {
+  match res {
+    case Ok(_) => false,
+    case Err(_) => true,
+  }
+}
+
+fn unwrapOrResult{T: Type, E: Type}(res: Result(T, E), fallback: T) -> T {
+  match res {
+    case Ok(v) => v,
+    case Err(_) => fallback,
+  }
+}
+
+fn unwrapOk{T: Type, E: Type}(res: Result(T, E), prf: isOk(res)) -> T {
+  match res {
+    case Ok(v) => v,
+    case Err(_) => absurd(prf),
+  }
+}
+
+fn mapResult{A: Type, B: Type, E: Type}(res: Result(A, E), f: A -> B) -> Result(B, E) {
+  match res {
+    case Ok(v) => Result.Ok(f(v)),
+    case Err(e) => Result.Err(e),
+  }
+}
+
+fn andThenResult{A: Type, B: Type, E: Type}(
+  res: Result(A, E),
+  f: A -> Result(B, E)
+) -> Result(B, E) {
+  match res {
+    case Ok(v) => f(v),
+    case Err(e) => Result.Err(e),
+  }
+}
+
+law mapResult_id{T: Type, E: Type}(res: Result(T, E)) : mapResult(res, x => x) === res {
+  match res {
+    case Ok(_) => refl,
+    case Err(_) => refl,
+  }
+}
+
+law mapResult_comp{A: Type, B: Type, C: Type, E: Type}(
+  res: Result(A, E),
+  f: A -> B,
+  g: B -> C
+) : mapResult(mapResult(res, f), g) === mapResult(res, x => g(f(x))) {
+  match res {
+    case Ok(_) => refl,
+    case Err(_) => refl,
+  }
+}
+
+law andThenResult_assoc{A: Type, B: Type, C: Type, E: Type}(
+  res: Result(A, E),
+  f: A -> Result(B, E),
+  g: B -> Result(C, E)
+) : andThenResult(andThenResult(res, f), g) === andThenResult(res, x => andThenResult(f(x), g)) {
+  match res {
+    case Ok(_) => refl,
+    case Err(_) => refl,
+  }
+}

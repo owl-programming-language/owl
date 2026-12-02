@@ -298,6 +298,7 @@ export type CoreTerm =
   | {
       readonly tag: "Match";
       readonly enumName: string;
+      readonly typeArgs?: ReadonlyArray<CoreTerm>;
       readonly scrutinee: CoreTerm;
       readonly cases: ReadonlyArray<CoreMatchCase>;
     }

@@ -315,10 +315,10 @@ type ResolveType<
   : T extends "Unit" ? void
   : T extends "Prop" | "Type" | `Type(${string})` ? unknown
   : T extends keyof TMap ? TMap[T]
-  : T extends `${infer ModName}.${infer TypeName}` ? LookupDepType<Deps, Trim<ModName>, Trim<TypeName>>
   : T extends `{${infer Inner}}` ? ResolveRecordFields<SplitTopCommas<Inner>, TMap, Deps, GenNames>
   : T extends `${string}->${string}` ? ResolveArrow<T, TMap, Deps, GenNames>
   : IsParameterizedDataType<T, GenNames> extends true ? { readonly tag: string; readonly [k: string]: any }
+  : T extends `${infer ModName}.${infer TypeName}` ? LookupDepType<Deps, Trim<ModName>, Trim<TypeName>>
   : unknown
   : unknown;
 

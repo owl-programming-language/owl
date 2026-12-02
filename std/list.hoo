@@ -1,0 +1,101 @@
+// Verified inductive List(T) module in @owl/std
+
+inductive List(T: Type) {
+  Nil,
+  Cons(head: T, tail: List(T)),
+}
+
+fn isEmpty{T: Type}(xs: List(T)) -> Bool {
+  match xs {
+    case Nil => true,
+    case Cons(_h, _t) => false,
+  }
+}
+
+fn head{T: Type}(xs: List(T), prf: !isEmpty(xs)) -> T {
+  match xs {
+    case Nil => absurd(prf),
+    case Cons(h, _t) => h,
+  }
+}
+
+fn headOr{T: Type}(xs: List(T), fallback: T) -> T {
+  match xs {
+    case Nil => fallback,
+    case Cons(h, _t) => h,
+  }
+}
+
+fn length{T: Type}(xs: List(T)) -> Nat {
+  match xs {
+    case Nil => 0n,
+    case Cons(_h, t) => 1n + length(t),
+  }
+}
+
+fn append{T: Type}(xs: List(T), ys: List(T)) -> List(T) {
+  match xs {
+    case Nil => ys,
+    case Cons(h, t) => List.Cons(h, append(t, ys)),
+  }
+}
+
+fn map{A: Type, B: Type}(xs: List(A), f: A -> B) -> List(B) {
+  match xs {
+    case Nil => List.Nil,
+    case Cons(h, t) => List.Cons(f(h), map(t, f)),
+  }
+}
+
+fn sumNat(xs: List(Nat)) -> Nat {
+  match xs {
+    case Nil => 0n,
+    case Cons(h, t) => h + sumNat(t),
+  }
+}
+
+law append_nil_right{T: Type}(xs: List(T)) : append(xs, List.Nil) === xs {
+  match xs {
+    case Nil => refl,
+    case Cons(_h, t) => rewrite append_nil_right(t) in refl,
+  }
+}
+
+law append_assoc{T: Type}(xs: List(T), ys: List(T), zs: List(T))
+  : append(append(xs, ys), zs) === append(xs, append(ys, zs)) {
+  match xs {
+    case Nil => refl,
+    case Cons(_h, t) => rewrite append_assoc(t, ys, zs) in refl,
+  }
+}
+
+law length_append{T: Type}(xs: List(T), ys: List(T))
+  : length(append(xs, ys)) === (length(xs) + length(ys)) {
+  match xs {
+    case Nil => refl,
+    case Cons(_h, t) => rewrite length_append(t, ys) in by linear,
+  }
+}
+
+law length_map{A: Type, B: Type}(xs: List(A), f: A -> B)
+  : length(map(xs, f)) === length(xs) {
+  match xs {
+    case Nil => refl,
+    case Cons(_h, t) => rewrite length_map(t, f) in refl,
+  }
+}
+
+law map_id{T: Type}(xs: List(T)) : map(xs, x => x) === xs {
+  match xs {
+    case Nil => refl,
+    case Cons(_h, t) => rewrite map_id(t) in refl,
+  }
+}
+
+law sumNat_append(xs: List(Nat), ys: List(Nat))
+  : sumNat(append(xs, ys)) === (sumNat(xs) + sumNat(ys)) {
+  match xs {
+    case Nil => refl,
+    case Cons(_h, t) => rewrite sumNat_append(t, ys) in by linear,
+  }
+}

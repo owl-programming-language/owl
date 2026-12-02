@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.mts",
-    "./register": "./src/register.mts"
+    "./register": "./src/register.mts",
+    "./std/*": "./std/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p editors/vscode/tsconfig.json --noEmit",
@@ -14,6 +15,7 @@
     "demo:escrow": "node examples/escrow.mts",
     "demo:order": "node examples/order_state.mts",
     "demo:modular": "node --import ./src/register.mts examples/modular_escrow.mts",
+    "demo:std": "node --import ./src/register.mts examples/cic_and_std.mts",
     "ext:build": "node scripts/build_vscode.mts",
     "ext:package": "pnpm run ext:build && (cd editors/vscode && ../../node_modules/.bin/vsce package --no-dependencies --allow-missing-repository -o owl-lang.vsix)",
     "ext:install": "pnpm run ext:package && \"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code\" --install-extension editors/vscode/owl-lang.vsix --force",

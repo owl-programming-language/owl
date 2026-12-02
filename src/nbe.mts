@@ -584,7 +584,11 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
         return evalCore([...env, ...fieldVals], globals, matchedCase.body);
       }
       if (scrutinee.tag === "VNeutral") {
-        const typeArgs = scrutinee.ty?.tag === "VEnumType" ? scrutinee.ty.typeArgs : [];
+        const typeArgs = term.typeArgs
+          ? term.typeArgs.map((a) => evalCore(env, globals, a))
+          : scrutinee.ty?.tag === "VEnumType"
+            ? scrutinee.ty.typeArgs
+            : [];
         return {
           tag: "VNeutral",
           ty: null,
@@ -649,7 +653,10 @@ export function quoteNeutral(depth: number, neu: Neutral): CoreTerm {
       const cases: CoreMatchCase[] = neu.cases.map((c) => {
         const variantDef = enumDef?.tag === "Enum" ? enumDef.variants.find((v) => v.name === c.variant) : undefined;
         const freshVars: Value[] = c.bindings.map((bName, i) => {
-          const fTy = variantDef?.fields[i] ? evalCore(neu.typeArgs, neu.globals, variantDef.fields[i]!.ty) : null;
+          const fTy =
+            variantDef?.fields[i] && enumDef?.tag === "Enum" && neu.typeArgs.length >= enumDef.params.length
+              ? evalCore(neu.typeArgs, neu.globals, variantDef.fields[i]!.ty)
+              : null;
           return makeNeutralVar(depth + i, bName, fTy);
         });
         const bodyVal = evalCore([...c.env, ...freshVars], neu.globals, c.body);
@@ -662,6 +669,7 @@ export function quoteNeutral(depth: number, neu: Neutral): CoreTerm {
       return {
         tag: "Match",
         enumName: neu.enumName,
+        ...(neu.typeArgs.length > 0 ? { typeArgs: neu.typeArgs.map((a) => quote(depth, a)) } : {}),
         scrutinee: quoteNeutral(depth, neu.scrutinee),
         cases,
       };

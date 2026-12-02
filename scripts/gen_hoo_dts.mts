@@ -35,6 +35,7 @@ if (args.length > 0) {
     }
   }
 } else {
+  collectHooFiles(path.join(rootDir, "std"), targets);
   collectHooFiles(path.join(rootDir, "examples"), targets);
   collectHooFiles(path.join(rootDir, "test"), targets);
 }

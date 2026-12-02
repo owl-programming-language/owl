@@ -1,0 +1,73 @@
+// Verified penny-safe Finance primitives in @owl/std
+
+type Split2 = {
+  primary: Nat,
+  remainder: Nat,
+}
+
+type VaultAccount = {
+  available: Nat,
+  locked: Nat,
+  feePool: Nat,
+}
+
+fn vaultTotal(v: VaultAccount) -> Nat {
+  v.available + v.locked + v.feePool
+}
+
+fn deductCapped(balance: Nat, requested: Nat) -> Split2 {
+  if requested <= balance {
+    { primary: requested, remainder: balance - requested }
+  } else {
+    { primary: balance, remainder: 0n }
+  }
+}
+
+fn lockFunds(
+  v: VaultAccount,
+  amount: Nat,
+  prf: amount <= v.available
+) -> VaultAccount {
+  {
+    ...v,
+    available: v.available - amount,
+    locked: v.locked + amount,
+  }
+}
+
+fn settleLocked(
+  v: VaultAccount,
+  amount: Nat,
+  fee: Nat,
+  prf: (amount <= v.locked) && (fee <= amount)
+) -> VaultAccount {
+  {
+    available: v.available + (amount - fee),
+    locked: v.locked - amount,
+    feePool: v.feePool + fee,
+  }
+}
+
+law deductCapped_conserves(balance: Nat, requested: Nat)
+  : (deductCapped(balance, requested).primary + deductCapped(balance, requested).remainder) === balance {
+  by linear
+}
+
+law deductCapped_bounded(balance: Nat, requested: Nat)
+  : deductCapped(balance, requested).primary <= balance {
+  by linear
+}
+
+law lockFunds_conserves(v: VaultAccount, amount: Nat, prf: amount <= v.available)
+  : vaultTotal(lockFunds(v, amount, prf)) === vaultTotal(v) {
+  by linear
+}
+
+law settleLocked_conserves(
+  v: VaultAccount,
+  amount: Nat,
+  fee: Nat,
+  prf: (amount <= v.locked) && (fee <= amount)
+) : vaultTotal(settleLocked(v, amount, fee, prf)) === vaultTotal(v) {
+  by linear
+}

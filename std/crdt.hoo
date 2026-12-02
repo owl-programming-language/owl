@@ -1,0 +1,90 @@
+// Verified Join-Semilattice CRDT primitives in @owl/std
+
+type GCounter2 = {
+  nodeA: Nat,
+  nodeB: Nat,
+}
+
+type LWWRegister = {
+  ts: Nat,
+  value: Nat,
+}
+
+fn maxNat(a: Nat, b: Nat) -> Nat {
+  if a >= b { a } else { b }
+}
+
+fn minNat(a: Nat, b: Nat) -> Nat {
+  if a <= b { a } else { b }
+}
+
+fn gcounterTotal(c: GCounter2) -> Nat {
+  c.nodeA + c.nodeB
+}
+
+fn incNodeA(c: GCounter2, delta: Nat) -> GCounter2 {
+  { ...c, nodeA: c.nodeA + delta }
+}
+
+fn mergeGCounter(a: GCounter2, b: GCounter2) -> GCounter2 {
+  {
+    nodeA: maxNat(a.nodeA, b.nodeA),
+    nodeB: maxNat(a.nodeB, b.nodeB),
+  }
+}
+
+fn mergeLWW(a: LWWRegister, b: LWWRegister) -> LWWRegister {
+  if a.ts > b.ts {
+    a
+  } else {
+    if b.ts > a.ts {
+      b
+    } else {
+      { ts: a.ts, value: maxNat(a.value, b.value) }
+    }
+  }
+}
+
+law maxNat_idem(a: Nat) : maxNat(a, a) === a {
+  by linear
+}
+
+law maxNat_comm(a: Nat, b: Nat) : maxNat(a, b) === maxNat(b, a) {
+  by linear
+}
+
+law maxNat_assoc(a: Nat, b: Nat, c: Nat)
+  : maxNat(maxNat(a, b), c) === maxNat(a, maxNat(b, c)) {
+  by linear
+}
+
+law gcounter_idem(a: GCounter2) : mergeGCounter(a, a) === a {
+  by linear
+}
+
+law gcounter_comm(a: GCounter2, b: GCounter2) : mergeGCounter(a, b) === mergeGCounter(b, a) {
+  by linear
+}
+
+law gcounter_assoc(a: GCounter2, b: GCounter2, c: GCounter2)
+  : mergeGCounter(mergeGCounter(a, b), c) === mergeGCounter(a, mergeGCounter(b, c)) {
+  by linear
+}
+
+law gcounter_monotone_left(a: GCounter2, b: GCounter2)
+  : gcounterTotal(a) <= gcounterTotal(mergeGCounter(a, b)) {
+  by linear
+}
+
+law lww_idem(a: LWWRegister) : mergeLWW(a, a) === a {
+  by linear
+}
+
+law lww_comm(a: LWWRegister, b: LWWRegister) : mergeLWW(a, b) === mergeLWW(b, a) {
+  by linear
+}
+
+law lww_assoc(a: LWWRegister, b: LWWRegister, c: LWWRegister)
+  : mergeLWW(mergeLWW(a, b), c) === mergeLWW(a, mergeLWW(b, c)) {
+  by linear
+}
