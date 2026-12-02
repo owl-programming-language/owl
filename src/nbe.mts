@@ -70,6 +70,7 @@ export interface GlobalEnumVariant {
 export interface GlobalEnumDef {
   readonly tag: "Enum";
   readonly name: string;
+  readonly enumId?: string;
   readonly univParams?: ReadonlyArray<string>;
   readonly params: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm; readonly implicit?: boolean }>;
   readonly indices: ReadonlyArray<{ readonly name: string; readonly ty: CoreTerm }>;
@@ -118,6 +119,7 @@ export type Neutral =
   | {
       readonly tag: "NMatch";
       readonly enumName: string;
+      readonly enumId?: string;
       readonly typeArgs: ReadonlyArray<Value>;
       readonly scrutinee: Neutral;
       readonly globals: GlobalEnv;
@@ -169,6 +171,7 @@ export type Value =
   | {
       readonly tag: "VEnumType";
       readonly enumName: string;
+      readonly enumId?: string;
       readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly typeArgs: ReadonlyArray<Value>;
       readonly isProp?: boolean;
@@ -176,6 +179,7 @@ export type Value =
   | {
       readonly tag: "VEnumVal";
       readonly enumName: string;
+      readonly enumId?: string;
       readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly variant: string;
       readonly fields: ReadonlyArray<{ readonly name: string; readonly val: Value }>;
@@ -286,6 +290,7 @@ export function substUnivInCore(
       return {
         tag: "EnumType",
         enumName: term.enumName,
+        ...(term.enumId !== undefined ? { enumId: term.enumId } : {}),
         ...(term.univArgs && term.univArgs.length > 0
           ? { univArgs: term.univArgs.map((u) => substLevel(u, subst)) }
           : {}),
@@ -297,6 +302,7 @@ export function substUnivInCore(
       return {
         tag: "EnumVal",
         enumName: term.enumName,
+        ...(term.enumId !== undefined ? { enumId: term.enumId } : {}),
         ...(term.univArgs && term.univArgs.length > 0
           ? { univArgs: term.univArgs.map((u) => substLevel(u, subst)) }
           : {}),
@@ -314,6 +320,7 @@ export function substUnivInCore(
       return {
         tag: "Match",
         enumName: term.enumName,
+        ...(term.enumId !== undefined ? { enumId: term.enumId } : {}),
         ...(term.typeArgs && term.typeArgs.length > 0
           ? { typeArgs: term.typeArgs.map((a) => substUnivInCore(a, subst)) }
           : {}),
@@ -501,7 +508,7 @@ export function areDefinitelyDisjoint(left: Value, right: Value): boolean {
     return true;
   }
   if (left.tag === "VEnumType" && right.tag === "VEnumType") {
-    if (left.enumName !== right.enumName) {
+    if ((left.enumId ?? left.enumName) !== (right.enumId ?? right.enumName)) {
       return true;
     }
     for (let i = 0; i < left.typeArgs.length && i < right.typeArgs.length; i++) {
@@ -510,7 +517,13 @@ export function areDefinitelyDisjoint(left: Value, right: Value): boolean {
       }
     }
   }
-  if (left.tag === "VEnumVal" && right.tag === "VEnumVal" && left.enumName === right.enumName) {
+  if (
+    left.tag === "VEnumVal" &&
+    right.tag === "VEnumVal" &&
+    !left.isProp &&
+    !right.isProp &&
+    (left.enumId ?? left.enumName) === (right.enumId ?? right.enumName)
+  ) {
     if (left.variant !== right.variant) {
       return true;
     }
@@ -819,6 +832,7 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
         return {
           tag: "VEnumType",
           enumName: entry.name,
+          ...(entry.enumId !== undefined ? { enumId: entry.enumId } : {}),
           ...(term.univArgs && term.univArgs.length > 0
             ? { univArgs: term.univArgs.map(normalizeLevel) }
             : {}),
@@ -936,9 +950,11 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
         const sortLE = uSubst ? substLevel(gEnum.sortLevelExpr, uSubst) : gEnum.sortLevelExpr;
         isProp = sortLE.tag === "Lit" && sortLE.value === 0;
       }
+      const enumId = term.enumId ?? (gEnum?.tag === "Enum" ? gEnum.enumId : undefined);
       return {
         tag: "VEnumType",
         enumName: term.enumName,
+        ...(enumId !== undefined ? { enumId } : {}),
         ...(term.univArgs && term.univArgs.length > 0
           ? { univArgs: term.univArgs.map(normalizeLevel) }
           : {}),
@@ -954,9 +970,11 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
         const sortLE = uSubst ? substLevel(gEnum.sortLevelExpr, uSubst) : gEnum.sortLevelExpr;
         isProp = sortLE.tag === "Lit" && sortLE.value === 0;
       }
+      const enumId = term.enumId ?? (gEnum?.tag === "Enum" ? gEnum.enumId : undefined);
       return {
         tag: "VEnumVal",
         enumName: term.enumName,
+        ...(enumId !== undefined ? { enumId } : {}),
         ...(term.univArgs && term.univArgs.length > 0
           ? { univArgs: term.univArgs.map(normalizeLevel) }
           : {}),
@@ -1018,12 +1036,16 @@ export function evalCore(env: ReadonlyArray<Value>, globals: GlobalEnv, term: Co
           : scrutinee.ty?.tag === "VEnumType"
             ? scrutinee.ty.typeArgs
             : [];
+        const enumId =
+          term.enumId ??
+          (scrutinee.ty?.tag === "VEnumType" ? scrutinee.ty.enumId : undefined);
         return {
           tag: "VNeutral",
           ty: null,
           neu: {
             tag: "NMatch",
             enumName: term.enumName,
+            ...(enumId !== undefined ? { enumId } : {}),
             typeArgs,
             scrutinee: scrutinee.neu,
             globals,
@@ -1106,6 +1128,7 @@ export function quoteNeutral(depth: number, neu: Neutral): CoreTerm {
       return {
         tag: "Match",
         enumName: neu.enumName,
+        ...(neu.enumId !== undefined ? { enumId: neu.enumId } : {}),
         ...(neu.typeArgs.length > 0 ? { typeArgs: neu.typeArgs.map((a) => quote(depth, a)) } : {}),
         scrutinee: quoteNeutral(depth, neu.scrutinee),
         cases,
@@ -1198,6 +1221,7 @@ export function quote(depth: number, val: Value): CoreTerm {
       return {
         tag: "EnumType",
         enumName: val.enumName,
+        ...(val.enumId !== undefined ? { enumId: val.enumId } : {}),
         ...(val.univArgs && val.univArgs.length > 0 ? { univArgs: val.univArgs } : {}),
         ...(val.typeArgs.length > 0 ? { typeArgs: val.typeArgs.map((a) => quote(depth, a)) } : {}),
       };
@@ -1205,6 +1229,7 @@ export function quote(depth: number, val: Value): CoreTerm {
       return {
         tag: "EnumVal",
         enumName: val.enumName,
+        ...(val.enumId !== undefined ? { enumId: val.enumId } : {}),
         ...(val.univArgs && val.univArgs.length > 0 ? { univArgs: val.univArgs } : {}),
         variant: val.variant,
         fields: val.fields.map((f) => ({ name: f.name, val: quote(depth, f.val) })),
@@ -1253,7 +1278,11 @@ function convNeutral(depth: number, n1: Neutral, n2: Neutral, strictOnly = false
         conv(depth, evalCore(n1.env, n1.globals, n1.elseBranch), evalCore(n2.env, n2.globals, n2.elseBranch))
       );
     case "NMatch": {
-      if (n2.tag !== "NMatch" || n1.enumName !== n2.enumName || n1.cases.length !== n2.cases.length) {
+      if (
+        n2.tag !== "NMatch" ||
+        (n1.enumId ?? n1.enumName) !== (n2.enumId ?? n2.enumName) ||
+        n1.cases.length !== n2.cases.length
+      ) {
         return false;
       }
       if (!convNeutral(depth, n1.scrutinee, n2.scrutinee, strictOnly)) {
@@ -1426,7 +1455,7 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
     case "VEnumType": {
       if (
         v2.tag !== "VEnumType" ||
-        v1.enumName !== v2.enumName ||
+        (v1.enumId ?? v1.enumName) !== (v2.enumId ?? v2.enumName) ||
         !sameUnivArgs(v1.univArgs, v2.univArgs) ||
         v1.typeArgs.length !== v2.typeArgs.length
       ) {
@@ -1442,7 +1471,7 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
     case "VEnumVal": {
       if (
         v2.tag !== "VEnumVal" ||
-        v1.enumName !== v2.enumName ||
+        (v1.enumId ?? v1.enumName) !== (v2.enumId ?? v2.enumName) ||
         v1.variant !== v2.variant ||
         v1.fields.length !== v2.fields.length
       ) {

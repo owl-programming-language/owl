@@ -147,8 +147,10 @@ function sanitizeGoPackageIdent(raw: string): string {
 }
 
 function sanitizeFileSlug(filePath: string): string {
-  const base = path.basename(filePath).replace(/\.[^.]+$/, "");
-  const clean = base.replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  const abs = path.resolve(filePath);
+  const base = path.basename(abs).replace(/\.[^.]+$/, "");
+  const suffix = abs.endsWith(".go") ? "_inline" : "_hoo";
+  const clean = `${base}${suffix}`.replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
   return clean || "owl";
 }
 
@@ -161,7 +163,7 @@ export function getHooGoOutPath(sourcePath: string): string {
   }
   if (abs.endsWith(".go")) {
     const stem = path.basename(abs, ".go");
-    return path.join(dir, `${stem}_hoo.gen.go`);
+    return path.join(dir, `${stem}_inline_hoo.gen.go`);
   }
   return path.join(dir, `${path.basename(abs)}_hoo.gen.go`);
 }
@@ -182,6 +184,10 @@ export function shouldAutoSyncHooGo(hooFilePath: string, hooSource: string): boo
   } catch {
     return false;
   }
+}
+
+function isGeneratedGoFilename(name: string): boolean {
+  return name.endsWith("_hoo.gen.go") || name.endsWith("_inline_hoo.gen.go") || name === "hoo_inline.gen.go";
 }
 
 export function resolveGoPackageName(
@@ -210,7 +216,7 @@ export function resolveGoPackageName(
   try {
     const files = fs
       .readdirSync(dir)
-      .filter((f) => f.endsWith(".go") && !f.endsWith("_hoo.gen.go") && f !== "hoo_inline.gen.go")
+      .filter((f) => f.endsWith(".go") && !isGeneratedGoFilename(f))
       .sort((a, b) => {
         const aTest = a.endsWith("_test.go") ? 1 : 0;
         const bTest = b.endsWith("_test.go") ? 1 : 0;
@@ -310,7 +316,18 @@ interface CompileScopeSlot {
   readonly valType: Value;
 }
 
-interface EmitState {
+interface SharedGoFlags {
+  needsReflect: boolean;
+  needsNatAdd: boolean;
+  needsNatSub: boolean;
+  needsNatMul: boolean;
+  needsIntAdd: boolean;
+  needsIntSub: boolean;
+  needsIntMul: boolean;
+  needsIntNeg: boolean;
+}
+
+interface EmitState extends SharedGoFlags {
   readonly fileSlug: string;
   readonly globals: GlobalEnv;
   readonly enumDefs: ReadonlyMap<string, GlobalEnumDef>;
@@ -318,8 +335,153 @@ interface EmitState {
   readonly reservedGlobals: ReadonlySet<string>;
   readonly usedScopeNames: Set<string>;
   readonly usedLocals: Set<string>;
-  needsReflect: boolean;
-  needsNatSub: boolean;
+}
+
+function mergeFlags(dst: SharedGoFlags, src: SharedGoFlags): void {
+  dst.needsReflect = dst.needsReflect || src.needsReflect;
+  dst.needsNatAdd = dst.needsNatAdd || src.needsNatAdd;
+  dst.needsNatSub = dst.needsNatSub || src.needsNatSub;
+  dst.needsNatMul = dst.needsNatMul || src.needsNatMul;
+  dst.needsIntAdd = dst.needsIntAdd || src.needsIntAdd;
+  dst.needsIntSub = dst.needsIntSub || src.needsIntSub;
+  dst.needsIntMul = dst.needsIntMul || src.needsIntMul;
+  dst.needsIntNeg = dst.needsIntNeg || src.needsIntNeg;
+}
+
+function resolveGoEnumDef(
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  enumName: string,
+  enumId?: string,
+): GlobalEnumDef | undefined {
+  if (enumId !== undefined) {
+    const byId = enumDefs.get(enumId);
+    if (byId) return byId;
+  }
+  const gEnum = globals.get(enumName);
+  if (gEnum?.tag === "Enum") {
+    return gEnum;
+  }
+  return enumDefs.get(enumName);
+}
+
+function unwrapEnumTypeArgs(
+  term: CoreTerm,
+): { readonly enumName: string; readonly typeArgs: ReadonlyArray<CoreTerm> } | null {
+  if (term.tag === "EnumType") {
+    return { enumName: term.enumName, typeArgs: term.typeArgs ?? [] };
+  }
+  if (term.tag === "App") {
+    const { head, args } = flattenAppSpine(term);
+    if (head.tag === "Global") {
+      return { enumName: head.name, typeArgs: args };
+    }
+  }
+  return null;
+}
+
+function mentionsVarIndexGo(term: CoreTerm, varIdx: number): boolean {
+  switch (term.tag) {
+    case "Var":
+      return term.index === varIdx;
+    case "Global":
+    case "Sort":
+    case "PrimType":
+    case "Lit":
+    case "Refl":
+    case "Proof":
+      return false;
+    case "Pi":
+      return mentionsVarIndexGo(term.domain, varIdx) || mentionsVarIndexGo(term.codomain, varIdx + 1);
+    case "Lam":
+      return mentionsVarIndexGo(term.domain, varIdx) || mentionsVarIndexGo(term.body, varIdx + 1);
+    case "App":
+      return mentionsVarIndexGo(term.fn, varIdx) || mentionsVarIndexGo(term.arg, varIdx);
+    case "Let":
+      return (
+        mentionsVarIndexGo(term.ty, varIdx) ||
+        mentionsVarIndexGo(term.val, varIdx) ||
+        mentionsVarIndexGo(term.body, varIdx + 1)
+      );
+    case "If":
+      return (
+        mentionsVarIndexGo(term.cond, varIdx) ||
+        mentionsVarIndexGo(term.thenBranch, varIdx) ||
+        mentionsVarIndexGo(term.elseBranch, varIdx)
+      );
+    case "RecordType":
+      return term.fields.some((f, j) => mentionsVarIndexGo(f.ty, varIdx + j));
+    case "RecordLit":
+      return term.fields.some((f) => !f.erased && mentionsVarIndexGo(f.val, varIdx));
+    case "Field":
+      return mentionsVarIndexGo(term.target, varIdx);
+    case "EnumType":
+      return term.typeArgs?.some((a) => mentionsVarIndexGo(a, varIdx)) ?? false;
+    case "EnumVal":
+      return term.fields.some((f) => !f.erased && mentionsVarIndexGo(f.val, varIdx));
+    case "Match":
+      return (
+        mentionsVarIndexGo(term.scrutinee, varIdx) ||
+        term.cases.some((c) => mentionsVarIndexGo(c.body, varIdx + c.bindings.length))
+      );
+    case "Unary":
+      return mentionsVarIndexGo(term.expr, varIdx);
+    case "Bin":
+      return mentionsVarIndexGo(term.left, varIdx) || mentionsVarIndexGo(term.right, varIdx);
+    case "EqType":
+      return (
+        mentionsVarIndexGo(term.ty, varIdx) ||
+        mentionsVarIndexGo(term.left, varIdx) ||
+        mentionsVarIndexGo(term.right, varIdx)
+      );
+  }
+}
+
+function isErasedValue(val: Value, enumDefs: ReadonlyMap<string, GlobalEnumDef>): boolean {
+  if (val.tag === "VSort" || val.tag === "VEqType" || val.tag === "VProof") {
+    return true;
+  }
+  if (val.tag === "VEnumType") {
+    const ed = enumDefs.get(val.enumId ?? val.enumName) ?? enumDefs.get(val.enumName);
+    return Boolean(val.isProp || (ed && ed.sortLevel === 0));
+  }
+  return false;
+}
+
+interface EnumRuntimeArgInfo {
+  readonly pos: number;
+  readonly name: string;
+  readonly methodName: string;
+  readonly goTy: string;
+}
+
+function getEnumRuntimeValueArgs(
+  ed: GlobalEnumDef,
+  globals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  localTypeNames: ReadonlyMap<number, string>,
+  emittedDecls: ReadonlySet<string>,
+): EnumRuntimeArgInfo[] {
+  const out: EnumRuntimeArgInfo[] = [];
+  const env: Value[] = [];
+  const allBinders = [...ed.params, ...ed.indices];
+  let methodIdx = 0;
+  for (let i = 0; i < allBinders.length; i++) {
+    const b = allBinders[i]!;
+    const domVal = evalCore(env, globals, b.ty);
+    if (b.ty.tag !== "Sort" && domVal.tag !== "VSort" && !isErasedValue(domVal, enumDefs)) {
+      const goTy = renderCoreToGoType(b.ty, env, localTypeNames, emittedDecls, globals, enumDefs);
+      out.push({
+        pos: i,
+        name: b.name,
+        methodName: `_owlTypeArg${methodIdx}`,
+        goTy,
+      });
+      methodIdx += 1;
+    }
+    env.push(makeNeutralVar(i, b.name, domVal));
+  }
+  return out;
 }
 
 function markSlotUsed(slot: CompileScopeSlot | undefined, state: EmitState): void {
@@ -803,6 +965,12 @@ function compileExpr(
         const canonical = entry.name;
         const hasProps = entry.params.some((p) => p.isProp);
         const goName = hasProps ? `_owl_${toGoPrivateName(canonical)}` : toGoExportedName(canonical);
+        const runtimeArgCount = entry.params.filter(
+          (p) => p.ty.tag !== "Sort" && !p.isProp && !p.implicit,
+        ).length;
+        if (entry.params.length === 0 || runtimeArgCount === 0) {
+          return `${goName}()`;
+        }
         return goName;
       }
       return "struct{}{}";
@@ -851,7 +1019,11 @@ function compileExpr(
 
     case "Unary": {
       const inner = compileExpr(term.expr, env, state, localTypeNames);
-      return term.op === "!" ? `!(${inner})` : `-(${inner})`;
+      if (term.op === "!") {
+        return `!(${inner})`;
+      }
+      state.needsIntNeg = true;
+      return `_owlIntNeg_${state.fileSlug}(${inner})`;
     }
 
     case "Bin": {
@@ -859,7 +1031,22 @@ function compileExpr(
       const r = compileExpr(term.right, env, state, localTypeNames);
       switch (term.op) {
         case "+":
+          if (term.domainKind === "String") {
+            return `(${l} + ${r})`;
+          }
+          if (term.domainKind === "Int") {
+            state.needsIntAdd = true;
+            return `_owlIntAdd_${state.fileSlug}(${l}, ${r})`;
+          }
+          state.needsNatAdd = true;
+          return `_owlNatAdd_${state.fileSlug}(${l}, ${r})`;
         case "*":
+          if (term.domainKind === "Int") {
+            state.needsIntMul = true;
+            return `_owlIntMul_${state.fileSlug}(${l}, ${r})`;
+          }
+          state.needsNatMul = true;
+          return `_owlNatMul_${state.fileSlug}(${l}, ${r})`;
         case "<":
         case "<=":
         case ">":
@@ -872,7 +1059,8 @@ function compileExpr(
             state.needsNatSub = true;
             return `_owlNatSub_${state.fileSlug}(${l}, ${r})`;
           }
-          return `(${l} - ${r})`;
+          state.needsIntSub = true;
+          return `_owlIntSub_${state.fileSlug}(${l}, ${r})`;
         case "==":
         case "!=": {
           const lVal = inferCoreValue(term.left, valEnv, state.globals, state.enumDefs);
@@ -1023,8 +1211,12 @@ function compileExpr(
       }
       if (head.tag === "Global") {
         const entry = state.globals.get(head.name);
+        if (entry?.tag === "Law") {
+          return "struct{}{}";
+        }
         if (entry?.tag === "Fn") {
           const fnGlobals = entry.moduleGlobals ?? state.globals;
+          const classified = classifyFnParamsForGo(entry, fnGlobals, state.enumDefs);
           const hasProps = entry.params.some((p) => p.isProp);
           const calleeGoName = hasProps
             ? `_owl_${toGoPrivateName(entry.name)}`
@@ -1047,7 +1239,11 @@ function compileExpr(
                 ),
               );
               pEnv.push(evalCore(valEnv, state.globals, argCore));
-            } else if (p.isProp || p.implicit) {
+            } else if (
+              p.isProp ||
+              (p.implicit && !classified.promotedImplicits.has(i)) ||
+              isErasedValue(evalCore(pEnv, fnGlobals, p.ty), state.enumDefs)
+            ) {
               const pTy = evalCore(pEnv, fnGlobals, p.ty);
               pEnv.push(makeNeutralVar(i, p.name, pTy));
             } else {
@@ -1066,6 +1262,10 @@ function compileExpr(
       let curExpr = compileExpr(head, env, state, localTypeNames);
       for (const a of args) {
         if (a.tag === "Sort" || a.tag === "EqType" || a.tag === "Refl" || a.tag === "Proof") {
+          continue;
+        }
+        const aTy = inferCoreValue(a, valEnv, state.globals, state.enumDefs);
+        if (aTy && isErasedValue(aTy, state.enumDefs)) {
           continue;
         }
         curExpr = `${curExpr}(${compileExpr(a, env, state, localTypeNames)})`;
@@ -1293,7 +1493,7 @@ function compileReturnLines(
         return lines;
       }
 
-      const ed = state.enumDefs.get(term.enumName);
+      const ed = resolveGoEnumDef(state.globals, state.enumDefs, term.enumName, term.enumId);
       if (ed && ed.sortLevel === 0) {
         const firstCase = term.cases[0];
         if (firstCase) {
@@ -1334,14 +1534,48 @@ function compileReturnLines(
         const taVals = rawTypeArgs.map((a) => evalCore(valEnv, state.globals, a));
         const fEnv = ed ? taVals.slice(0, ed.params.length) : [];
         const caseSlots: CompileScopeSlot[] = [];
-        const boundVars: Array<{ readonly localName: string; readonly fieldGoName: string }> = [];
+        const boundVars: Array<{ readonly localName: string; readonly rhsSuffix: string }> = [];
 
         if (variantDef) {
           for (let fi = 0; fi < variantDef.fields.length; fi++) {
             const f = variantDef.fields[fi]!;
             const fVal = evalCore(fEnv, state.globals, f.ty);
-            const isErased = f.implicit || f.isProp || fVal.tag === "VEqType" || fVal.tag === "VSort";
-            if (isErased) {
+            const isPropOrSort = f.isProp || fVal.tag === "VEqType" || fVal.tag === "VSort";
+            let implicitRecover: { readonly explicitFieldGo: string; readonly methodName: string; readonly offset: bigint } | null = null;
+            if (f.implicit && !isPropOrSort) {
+              for (let fj = fi + 1; fj < variantDef.fields.length; fj++) {
+                const ef = variantDef.fields[fj]!;
+                if (ef.implicit || ef.isProp) continue;
+                const unwrapped = unwrapEnumTypeArgs(ef.ty);
+                if (!unwrapped) continue;
+                const targetEd = resolveGoEnumDef(state.globals, state.enumDefs, unwrapped.enumName);
+                if (!targetEd) continue;
+                const rtArgs = getEnumRuntimeValueArgs(targetEd, state.globals, state.enumDefs, new Map(), state.emittedDecls);
+                const targetIdx = fj - fi - 1;
+                for (const rta of rtArgs) {
+                  const pat = unwrapped.typeArgs[rta.pos];
+                  if (!pat) continue;
+                  if (pat.tag === "Var" && pat.index === targetIdx) {
+                    implicitRecover = { explicitFieldGo: toGoExportedName(ef.name), methodName: rta.methodName, offset: 0n };
+                    break;
+                  }
+                  if (pat.tag === "Bin" && pat.op === "+" && pat.domainKind === "Nat") {
+                    const off =
+                      pat.left.tag === "Var" && pat.left.index === targetIdx && pat.right.tag === "Lit" && pat.right.lit.tag === "Nat"
+                        ? pat.right.lit.value
+                        : pat.right.tag === "Var" && pat.right.index === targetIdx && pat.left.tag === "Lit" && pat.left.lit.tag === "Nat"
+                          ? pat.left.lit.value
+                          : null;
+                    if (off !== null) {
+                      implicitRecover = { explicitFieldGo: toGoExportedName(ef.name), methodName: rta.methodName, offset: off };
+                      break;
+                    }
+                  }
+                }
+                if (implicitRecover) break;
+              }
+            }
+            if (isPropOrSort || (f.implicit && !implicitRecover)) {
               const erasedSlot: CompileScopeSlot = {
                 kind: "erased",
                 goExpr: "struct{}{}",
@@ -1349,6 +1583,26 @@ function compileReturnLines(
               };
               caseSlots.push(erasedSlot);
               fEnv.push(erasedSlot.valType);
+            } else if (implicitRecover) {
+              const bindName = c.bindings[fi] ?? f.name;
+              const localVar = makeFreshLocal(bindName, state.usedScopeNames, state.reservedGlobals);
+              const baseCall = `.${implicitRecover.explicitFieldGo}.${implicitRecover.methodName}()`;
+              const rhsSuffix =
+                implicitRecover.offset > 0n
+                  ? `__sub__${baseCall}__${implicitRecover.offset}`
+                  : baseCall;
+              if (implicitRecover.offset > 0n) {
+                state.needsNatSub = true;
+              }
+              const runtimeSlot: CompileScopeSlot = {
+                kind: "runtime",
+                goExpr: localVar,
+                rootLocal: localVar,
+                valType: makeNeutralVar(env.length + fi, bindName, fVal),
+              };
+              caseSlots.push(runtimeSlot);
+              boundVars.push({ localName: localVar, rhsSuffix });
+              fEnv.push(runtimeSlot.valType);
             } else {
               const bindName = c.bindings[fi] ?? f.name;
               const localVar = makeFreshLocal(bindName, state.usedScopeNames, state.reservedGlobals);
@@ -1360,7 +1614,7 @@ function compileReturnLines(
                 valType: makeNeutralVar(env.length + fi, bindName, fVal),
               };
               caseSlots.push(runtimeSlot);
-              boundVars.push({ localName: localVar, fieldGoName });
+              boundVars.push({ localName: localVar, rhsSuffix: `.${fieldGoName}` });
               fEnv.push(runtimeSlot.valType);
             }
           }
@@ -1387,7 +1641,14 @@ function compileReturnLines(
         const bindingsPrelude: string[] = [];
         for (const bv of boundVars) {
           if (state.usedLocals.has(bv.localName)) {
-            bindingsPrelude.push(`${indent}  ${bv.localName} := ${switchVar}.${bv.fieldGoName}`);
+            if (bv.rhsSuffix.startsWith("__sub__")) {
+              const [, baseCall, offStr] = bv.rhsSuffix.split("__");
+              bindingsPrelude.push(
+                `${indent}  ${bv.localName} := _owlNatSub_${state.fileSlug}(${switchVar}${baseCall}, uint64(${offStr}))`,
+              );
+            } else {
+              bindingsPrelude.push(`${indent}  ${bv.localName} := ${switchVar}${bv.rhsSuffix}`);
+            }
             state.usedLocals.add(switchVar);
           }
         }
@@ -1768,6 +2029,9 @@ function emitEnumGo(
   emittedDecls: ReadonlySet<string>,
   globals: GlobalEnv,
   enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+  fileSlug: string,
+  reservedGlobals: ReadonlySet<string>,
+  sharedFlags: SharedGoFlags,
 ): string[] {
   if (ed.sortLevel === 0) {
     return [];
@@ -1793,10 +2057,13 @@ function emitEnumGo(
 
   const tpDecl = typeParamNames.length > 0 ? `[${typeParamNames.map((t) => `${t} any`).join(", ")}]` : "";
   const tpUse = typeParamNames.length > 0 ? `[${typeParamNames.join(", ")}]` : "";
+  const markerParams = typeParamNames.join(", ");
+  const runtimeArgs = getEnumRuntimeValueArgs(ed, globals, enumDefs, localTypeNames, emittedDecls);
 
   const lines: string[] = [
     `type ${goName}${tpDecl} interface {`,
-    `\t${markerMethod}()`,
+    `\t${markerMethod}(${markerParams})`,
+    ...runtimeArgs.map((ra) => `\t${ra.methodName}() ${ra.goTy}`),
     "}",
   ];
 
@@ -1805,6 +2072,17 @@ function emitEnumGo(
     const curEnv = [...enumEnv];
     const runtimeFields: Array<{ readonly origName: string; readonly goField: string; readonly goParam: string; readonly goTy: string }> = [];
     const usedFieldParams = new Set<string>();
+    const vFieldSlots: CompileScopeSlot[] = [];
+
+    for (let pi = 0; pi < ed.params.length; pi++) {
+      const p = ed.params[pi]!;
+      const pv = enumEnv[pi]!;
+      if (p.ty.tag === "Sort") {
+        vFieldSlots.push({ kind: "typeParam", goExpr: localTypeNames.get(pi)!, valType: pv });
+      } else {
+        vFieldSlots.push({ kind: "erased", goExpr: "struct{}{}", valType: pv });
+      }
+    }
 
     for (const f of v.fields) {
       const fVal = evalCore(curEnv, globals, f.ty);
@@ -1813,8 +2091,74 @@ function emitEnumGo(
         const goField = toGoExportedName(f.name);
         const goParam = makeFreshLocal(f.name, usedFieldParams, new Set());
         runtimeFields.push({ origName: f.name, goField, goParam, goTy });
+        const nv = makeNeutralVar(curEnv.length, f.name, fVal);
+        curEnv.push(nv);
+        vFieldSlots.push({ kind: "runtime", goExpr: `c.${goField}`, rootLocal: "c", valType: nv });
+      } else {
+        const nv = makeNeutralVar(curEnv.length, f.name, fVal);
+        curEnv.push(nv);
+        vFieldSlots.push({ kind: "erased", goExpr: "struct{}{}", valType: nv });
       }
-      curEnv.push(makeNeutralVar(curEnv.length, f.name, fVal));
+    }
+
+    // Recover implicit variant fields from explicit variant fields for _owlTypeArg* methods
+    const implicitFieldPreludes: Array<{ readonly varName: string; readonly expr: string; readonly fieldIdx: number }> = [];
+    const argSlotsCopy = [...vFieldSlots];
+    for (let fi = 0; fi < v.fields.length; fi++) {
+      const f = v.fields[fi]!;
+      const slotIdx = ed.params.length + fi;
+      if (!f.implicit || f.ty.tag === "Sort" || f.isProp) continue;
+      for (let fj = fi + 1; fj < v.fields.length; fj++) {
+        const ef = v.fields[fj]!;
+        if (ef.implicit || ef.isProp) continue;
+        const unwrapped = unwrapEnumTypeArgs(ef.ty);
+        if (!unwrapped) continue;
+        const targetEd = resolveGoEnumDef(globals, enumDefs, unwrapped.enumName);
+        if (!targetEd) continue;
+        const rtArgs = getEnumRuntimeValueArgs(targetEd, globals, enumDefs, localTypeNames, emittedDecls);
+        const targetIdx = fj - fi - 1;
+        for (const rta of rtArgs) {
+          const pat = unwrapped.typeArgs[rta.pos];
+          if (!pat) continue;
+          const goField = toGoExportedName(ef.name);
+          if (pat.tag === "Var" && pat.index === targetIdx) {
+            const vName = makeFreshLocal(f.name, new Set(), reservedGlobals);
+            implicitFieldPreludes.push({ varName: vName, expr: `c.${goField}.${rta.methodName}()`, fieldIdx: slotIdx });
+            argSlotsCopy[slotIdx] = {
+              kind: "runtime",
+              goExpr: vName,
+              rootLocal: vName,
+              valType: argSlotsCopy[slotIdx]!.valType,
+            };
+            break;
+          }
+          if (pat.tag === "Bin" && pat.op === "+" && pat.domainKind === "Nat") {
+            const off =
+              pat.left.tag === "Var" && pat.left.index === targetIdx && pat.right.tag === "Lit" && pat.right.lit.tag === "Nat"
+                ? pat.right.lit.value
+                : pat.right.tag === "Var" && pat.right.index === targetIdx && pat.left.tag === "Lit" && pat.left.lit.tag === "Nat"
+                  ? pat.left.lit.value
+                  : null;
+            if (off !== null) {
+              sharedFlags.needsNatSub = true;
+              const vName = makeFreshLocal(f.name, new Set(), reservedGlobals);
+              implicitFieldPreludes.push({
+                varName: vName,
+                expr: `_owlNatSub_${fileSlug}(c.${goField}.${rta.methodName}(), uint64(${off}))`,
+                fieldIdx: slotIdx,
+              });
+              argSlotsCopy[slotIdx] = {
+                kind: "runtime",
+                goExpr: vName,
+                rootLocal: vName,
+                valType: argSlotsCopy[slotIdx]!.valType,
+              };
+              break;
+            }
+          }
+        }
+        if (argSlotsCopy[slotIdx]!.kind === "runtime") break;
+      }
     }
 
     lines.push("");
@@ -1827,7 +2171,45 @@ function emitEnumGo(
       }
       lines.push("}");
     }
-    lines.push(`func (${vGoName}${tpUse}) ${markerMethod}() {}`);
+    lines.push(`func (${vGoName}${tpUse}) ${markerMethod}(${markerParams}) {}`);
+
+    for (const ra of runtimeArgs) {
+      const idxTerm =
+        ra.pos >= ed.params.length
+          ? v.returnIndices?.[ra.pos - ed.params.length]
+          : undefined;
+      if (idxTerm) {
+        const mState: EmitState = {
+          fileSlug,
+          globals,
+          enumDefs,
+          emittedDecls,
+          reservedGlobals,
+          usedScopeNames: new Set(["c"]),
+          usedLocals: new Set(),
+          needsReflect: false,
+          needsNatAdd: false,
+          needsNatSub: false,
+          needsNatMul: false,
+          needsIntAdd: false,
+          needsIntSub: false,
+          needsIntMul: false,
+          needsIntNeg: false,
+        };
+        const retBody = compileReturnLines(idxTerm, argSlotsCopy, mState, localTypeNames, "\t", undefined, ra.goTy);
+        mergeFlags(sharedFlags, mState);
+        const usedImplicitLines = implicitFieldPreludes
+          .filter((ip) => mState.usedLocals.has(ip.varName))
+          .map((ip) => `\t${ip.varName} := ${ip.expr}`);
+        const recv = mState.usedLocals.has("c") || usedImplicitLines.length > 0 ? `c ${vGoName}${tpUse}` : `${vGoName}${tpUse}`;
+        lines.push(`func (${recv}) ${ra.methodName}() ${ra.goTy} {`);
+        lines.push(...usedImplicitLines);
+        lines.push(...retBody);
+        lines.push("}");
+      } else {
+        lines.push(`func (${vGoName}${tpUse}) ${ra.methodName}() ${ra.goTy} { var zero ${ra.goTy}; return zero }`);
+      }
+    }
 
     const ctorParams = runtimeFields.map((rf) => `${rf.goParam} ${rf.goTy}`).join(", ");
     const ctorInits = runtimeFields.map((rf) => `${rf.goField}: ${rf.goParam}`).join(", ");
@@ -1881,31 +2263,122 @@ function lowerPropTermToGoBool(
   }
 }
 
+interface FnParamClassification {
+  readonly explicitDataIndices: ReadonlyArray<number>;
+  readonly recoveredImplicits: ReadonlyMap<
+    number,
+    { readonly sourceParamIdx: number; readonly methodName: string; readonly offset: bigint }
+  >;
+  readonly promotedImplicits: ReadonlySet<number>;
+}
+
+function classifyFnParamsForGo(
+  def: GlobalFnDef,
+  fnGlobals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): FnParamClassification {
+  const innerBody = unwrapLamBody(def.body, def.params.length);
+  const explicitDataIndices: number[] = [];
+  const env: Value[] = [];
+  for (let i = 0; i < def.params.length; i++) {
+    const p = def.params[i]!;
+    const domVal = evalCore(env, fnGlobals, p.ty);
+    if (p.ty.tag !== "Sort" && !p.isProp && !p.implicit && !isErasedValue(domVal, enumDefs)) {
+      explicitDataIndices.push(i);
+    }
+    env.push(makeNeutralVar(i, p.name, domVal));
+  }
+
+  const recoveredImplicits = new Map<
+    number,
+    { readonly sourceParamIdx: number; readonly methodName: string; readonly offset: bigint }
+  >();
+  const promotedImplicits = new Set<number>();
+
+  for (let i = 0; i < def.params.length; i++) {
+    const p = def.params[i]!;
+    if (!p.implicit || p.ty.tag === "Sort" || p.isProp) continue;
+    const bodyVarIdx = def.params.length - 1 - i;
+    const usedInBody = mentionsVarIndexGo(innerBody, bodyVarIdx);
+    const usedInProp = def.params.some(
+      (other, j) => j > i && other.isProp && mentionsVarIndexGo(other.ty, j - 1 - i),
+    );
+    if (!usedInBody && !usedInProp) continue;
+
+    for (const pPos of explicitDataIndices) {
+      if (pPos <= i) continue;
+      const dp = def.params[pPos]!;
+      const unwrapped = unwrapEnumTypeArgs(dp.ty);
+      if (!unwrapped) continue;
+      const targetEd = resolveGoEnumDef(fnGlobals, enumDefs, unwrapped.enumName);
+      if (!targetEd) continue;
+      const rtArgs = getEnumRuntimeValueArgs(targetEd, fnGlobals, enumDefs, new Map(), new Set());
+      const targetIdxInDp = pPos - 1 - i;
+      for (const rta of rtArgs) {
+        const pat = unwrapped.typeArgs[rta.pos];
+        if (!pat) continue;
+        if (pat.tag === "Var" && pat.index === targetIdxInDp) {
+          recoveredImplicits.set(i, { sourceParamIdx: pPos, methodName: rta.methodName, offset: 0n });
+          break;
+        }
+        if (pat.tag === "Bin" && pat.op === "+" && pat.domainKind === "Nat") {
+          const offset =
+            pat.left.tag === "Var" && pat.left.index === targetIdxInDp && pat.right.tag === "Lit" && pat.right.lit.tag === "Nat"
+              ? pat.right.lit.value
+              : pat.right.tag === "Var" && pat.right.index === targetIdxInDp && pat.left.tag === "Lit" && pat.left.lit.tag === "Nat"
+                ? pat.left.lit.value
+                : null;
+          if (offset !== null) {
+            recoveredImplicits.set(i, { sourceParamIdx: pPos, methodName: rta.methodName, offset });
+            break;
+          }
+        }
+      }
+      if (recoveredImplicits.has(i)) break;
+    }
+
+    if (!recoveredImplicits.has(i)) {
+      promotedImplicits.add(i);
+    }
+  }
+
+  return { explicitDataIndices, recoveredImplicits, promotedImplicits };
+}
+
 function emitFnGo(
   def: GlobalFnDef,
   emittedDecls: ReadonlySet<string>,
   reservedGlobals: ReadonlySet<string>,
   globalEnumDefs: ReadonlyMap<string, GlobalEnumDef>,
   fileSlug: string,
-  sharedStateFlags: { needsReflect: boolean; needsNatSub: boolean },
+  sharedStateFlags: SharedGoFlags,
 ): string[] {
   const fnGlobals = def.moduleGlobals ?? new Map<string, GlobalEntry>();
   const env: Value[] = [];
   const localTypeNames = new Map<number, string>();
   const typeParamNames: string[] = [];
   const usedScopeNames = new Set<string>();
+  const classified = classifyFnParamsForGo(def, fnGlobals, globalEnumDefs);
 
   const paramSlots: CompileScopeSlot[] = [];
   const dataParams: Array<{
     readonly index: number;
     readonly origName: string;
     readonly goParam: string;
-    readonly goField: string;
+    readonly proofField: string;
     readonly goTy: string;
     readonly valTy: Value;
     readonly coreTy: CoreTerm;
   }> = [];
   const propParams: Array<{ readonly index: number; readonly ty: CoreTerm }> = [];
+  const paramIndexToGoName = new Map<number, string>();
+  const recoveredImplicits: Array<{
+    readonly paramIdx: number;
+    readonly goLocal: string;
+    readonly sourceParamIdx: number;
+    readonly methodName: string;
+    readonly offset: bigint;
+  }> = [];
 
   for (let i = 0; i < def.params.length; i++) {
     const p = def.params[i]!;
@@ -1922,7 +2395,20 @@ function emitFnGo(
       const nv = makeNeutralVar(i, p.name, domVal);
       env.push(nv);
       paramSlots.push({ kind: "erased", goExpr: "struct{}{}", valType: nv });
-    } else if (p.implicit || domVal.tag === "VEqType") {
+    } else if (p.implicit && classified.recoveredImplicits.has(i)) {
+      const rec = classified.recoveredImplicits.get(i)!;
+      const goLocal = makeFreshLocal(p.name, usedScopeNames, reservedGlobals);
+      const nv = makeNeutralVar(i, p.name, domVal);
+      env.push(nv);
+      paramSlots.push({ kind: "runtime", goExpr: goLocal, rootLocal: goLocal, valType: nv });
+      recoveredImplicits.push({
+        paramIdx: i,
+        goLocal,
+        sourceParamIdx: rec.sourceParamIdx,
+        methodName: rec.methodName,
+        offset: rec.offset,
+      });
+    } else if ((p.implicit && !classified.promotedImplicits.has(i)) || isErasedValue(domVal, globalEnumDefs)) {
       const nv = makeNeutralVar(i, p.name, domVal);
       env.push(nv);
       paramSlots.push({ kind: "erased", goExpr: "struct{}{}", valType: nv });
@@ -1944,11 +2430,12 @@ function emitFnGo(
         rootLocal: goParam,
         valType: nv,
       });
+      paramIndexToGoName.set(i, goParam);
       dataParams.push({
         index: i,
         origName: p.name,
         goParam,
-        goField: toGoExportedName(goParam),
+        proofField: `_arg${dataParams.length}`,
         goTy,
         valTy: domVal,
         coreTy: p.ty,
@@ -1957,7 +2444,7 @@ function emitFnGo(
   }
 
   const retVal = evalCore(env, fnGlobals, def.retType);
-  if (retVal.tag === "VSort" || retVal.tag === "VEqType") {
+  if (retVal.tag === "VSort" || isErasedValue(retVal, globalEnumDefs)) {
     return [];
   }
 
@@ -1983,7 +2470,13 @@ function emitFnGo(
     usedScopeNames,
     usedLocals: new Set(),
     needsReflect: false,
+    needsNatAdd: false,
     needsNatSub: false,
+    needsNatMul: false,
+    needsIntAdd: false,
+    needsIntSub: false,
+    needsIntMul: false,
+    needsIntNeg: false,
   };
 
   const innerBody = unwrapLamBody(def.body, def.params.length);
@@ -1996,9 +2489,25 @@ function emitFnGo(
     def.retType,
     retGo,
   );
+
+  const recoveredPrelude: string[] = [];
+  for (const ri of recoveredImplicits) {
+    if (!emitState.usedLocals.has(ri.goLocal)) continue;
+    const srcGo = paramIndexToGoName.get(ri.sourceParamIdx)!;
+    emitState.usedLocals.add(srcGo);
+    if (ri.offset > 0n) {
+      emitState.needsNatSub = true;
+      recoveredPrelude.push(
+        `\t${ri.goLocal} := _owlNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), uint64(${ri.offset}))`,
+      );
+    } else {
+      recoveredPrelude.push(`\t${ri.goLocal} := ${srcGo}.${ri.methodName}()`);
+    }
+  }
+  const finalBodyLines = [...recoveredPrelude, ...bodyLines];
   for (const dp of dataParams) {
     if (!emitState.usedLocals.has(dp.goParam)) {
-      bodyLines.unshift(`\t_ = ${dp.goParam}`);
+      finalBodyLines.unshift(`\t_ = ${dp.goParam}`);
     }
   }
 
@@ -2007,49 +2516,26 @@ function emitFnGo(
 
   if (propParams.length === 0) {
     lines.push(`func ${goName}${tpDecl}(${paramSig}) ${retGo} {`);
-    lines.push(...bodyLines);
+    lines.push(...finalBodyLines);
     lines.push("}");
   } else {
     // 1. Unexported verified kernel implementation (called directly between verified Owl functions)
     lines.push(`func ${internalName}${tpDecl}(${paramSig}) ${retGo} {`);
-    lines.push(...bodyLines);
+    lines.push(...finalBodyLines);
     lines.push("}");
     lines.push("");
 
-    // 2. Argument-bound zero-forgery proof token struct
+    // 2. Argument-bound zero-forgery proof token struct with unexported snapshot fields
     const proofName = `${goName}Proof`;
     lines.push(`type ${proofName}${tpDecl} struct {`);
     lines.push("\t_owlVerifiedByKernel bool");
     for (const dp of dataParams) {
-      lines.push(`\t${dp.goField} ${dp.goTy}`);
+      lines.push(`\t${dp.proofField} ${dp.goTy}`);
     }
     lines.push("}");
     lines.push("");
 
-    // 3. Proof-gated public entrypoint
-    const prfParam = makeFreshLocal("prf", new Set(dataParams.map((d) => d.goParam)), reservedGlobals);
-    const gatedParams = paramSig ? `${paramSig}, ${prfParam} ${proofName}${tpUse}` : `${prfParam} ${proofName}${tpUse}`;
-    lines.push(`func ${goName}${tpDecl}(${gatedParams}) ${retGo} {`);
-    const mismatchConds: string[] = [`!${prfParam}._owlVerifiedByKernel`];
-    for (const dp of dataParams) {
-      if (isComparableValue(dp.valTy, fnGlobals, globalEnumDefs)) {
-        mismatchConds.push(`${prfParam}.${dp.goField} != ${dp.goParam}`);
-      } else {
-        emitState.needsReflect = true;
-        mismatchConds.push(`!reflect.DeepEqual(${prfParam}.${dp.goField}, ${dp.goParam})`);
-      }
-    }
-    lines.push(`\tif ${mismatchConds.join(" || ")} {`);
-    lines.push(
-      `\t\tpanic(${JSON.stringify(
-        `[Owl Runtime Guard] invalid or mismatched ${proofName}; call Check${goName} or Try${goName}`,
-      )})`,
-    );
-    lines.push("\t}");
-    lines.push(`\treturn ${internalName}${tpUse}(${dataParams.map((d) => d.goParam).join(", ")})`);
-    lines.push("}");
-
-    // 4. Runtime precondition verifier & Try helper when all Prop params are decidable
+    // Compile decidable Prop checks for both Check<Fn> and runtime defense-in-depth inside <Fn>
     const propState: EmitState = {
       ...emitState,
       usedScopeNames: new Set(usedScopeNames),
@@ -2070,12 +2556,55 @@ function emitFnGo(
       }
       boolChecks.push(lowered);
     }
+
+    const propRecoveredPrelude: string[] = [];
+    for (const ri of recoveredImplicits) {
+      if (!propState.usedLocals.has(ri.goLocal)) continue;
+      const srcGo = paramIndexToGoName.get(ri.sourceParamIdx)!;
+      propState.usedLocals.add(srcGo);
+      if (ri.offset > 0n) {
+        propState.needsNatSub = true;
+        propRecoveredPrelude.push(
+          `\t${ri.goLocal} := _owlNatSub_${fileSlug}(${srcGo}.${ri.methodName}(), uint64(${ri.offset}))`,
+        );
+      } else {
+        propRecoveredPrelude.push(`\t${ri.goLocal} := ${srcGo}.${ri.methodName}()`);
+      }
+    }
+
+    // 3. Proof-gated public entrypoint (verifies unexported proof token + re-checks decidable preconditions)
+    const prfParam = makeFreshLocal("prf", new Set(dataParams.map((d) => d.goParam)), reservedGlobals);
+    const gatedParams = paramSig ? `${paramSig}, ${prfParam} ${proofName}${tpUse}` : `${prfParam} ${proofName}${tpUse}`;
+    lines.push(`func ${goName}${tpDecl}(${gatedParams}) ${retGo} {`);
+    const mismatchConds: string[] = [`!${prfParam}._owlVerifiedByKernel`];
+    for (const dp of dataParams) {
+      if (isComparableValue(dp.valTy, fnGlobals, globalEnumDefs)) {
+        mismatchConds.push(`${prfParam}.${dp.proofField} != ${dp.goParam}`);
+      } else {
+        emitState.needsReflect = true;
+        mismatchConds.push(`!reflect.DeepEqual(${prfParam}.${dp.proofField}, ${dp.goParam})`);
+      }
+    }
+    if (allDecidable && boolChecks.length > 0) {
+      lines.push(...propRecoveredPrelude);
+      mismatchConds.push(`!(${boolChecks.join(" && ")})`);
+    }
+    lines.push(`\tif ${mismatchConds.join(" || ")} {`);
+    lines.push(
+      `\t\tpanic(${JSON.stringify(
+        `[Owl Runtime Guard] invalid or mismatched ${proofName}; call Check${goName} or Try${goName}`,
+      )})`,
+    );
+    lines.push("\t}");
+    lines.push(`\treturn ${internalName}${tpUse}(${dataParams.map((d) => d.goParam).join(", ")})`);
+    lines.push("}");
+
     if (allDecidable) {
-      emitState.needsReflect = emitState.needsReflect || propState.needsReflect;
-      emitState.needsNatSub = emitState.needsNatSub || propState.needsNatSub;
+      mergeFlags(emitState, propState);
 
       lines.push("");
       lines.push(`func Check${goName}${tpDecl}(${paramSig}) (${proofName}${tpUse}, bool) {`);
+      lines.push(...propRecoveredPrelude);
       for (const dp of dataParams) {
         if (!propState.usedLocals.has(dp.goParam)) {
           lines.push(`\t_ = ${dp.goParam}`);
@@ -2086,7 +2615,7 @@ function emitFnGo(
         lines.push(`\t\treturn ${proofName}${tpUse}{}, false`);
         lines.push("\t}");
       }
-      const fieldInits = ["_owlVerifiedByKernel: true", ...dataParams.map((d) => `${d.goField}: ${d.goParam}`)];
+      const fieldInits = ["_owlVerifiedByKernel: true", ...dataParams.map((d) => `${d.proofField}: ${d.goParam}`)];
       lines.push(`\treturn ${proofName}${tpUse}{${fieldInits.join(", ")}}, true`);
       lines.push("}");
 
@@ -2103,8 +2632,7 @@ function emitFnGo(
     }
   }
 
-  sharedStateFlags.needsReflect = sharedStateFlags.needsReflect || emitState.needsReflect;
-  sharedStateFlags.needsNatSub = sharedStateFlags.needsNatSub || emitState.needsNatSub;
+  mergeFlags(sharedStateFlags, emitState);
   return lines;
 }
 
@@ -2143,7 +2671,16 @@ export function generateGoFromPrograms(
     }
   }
 
-  const sharedFlags = { needsReflect: false, needsNatSub: false };
+  const sharedFlags: SharedGoFlags = {
+    needsReflect: false,
+    needsNatAdd: false,
+    needsNatSub: false,
+    needsNatMul: false,
+    needsIntAdd: false,
+    needsIntSub: false,
+    needsIntMul: false,
+    needsIntNeg: false,
+  };
   const refCheckState: EmitState = {
     fileSlug,
     globals: collected.globals,
@@ -2153,7 +2690,13 @@ export function generateGoFromPrograms(
     usedScopeNames: new Set(),
     usedLocals: new Set(),
     needsReflect: false,
+    needsNatAdd: false,
     needsNatSub: false,
+    needsNatMul: false,
+    needsIntAdd: false,
+    needsIntSub: false,
+    needsIntMul: false,
+    needsIntNeg: false,
   };
 
   const declChunks: string[][] = [];
@@ -2171,7 +2714,15 @@ export function generateGoFromPrograms(
       );
       if (lines.length > 0) declChunks.push(lines);
     } else if (entry.tag === "Enum") {
-      const lines = emitEnumGo(entry, emittedDecls, collected.globals, collected.enumDefs);
+      const lines = emitEnumGo(
+        entry,
+        emittedDecls,
+        collected.globals,
+        collected.enumDefs,
+        fileSlug,
+        reservedGlobals,
+        sharedFlags,
+      );
       if (lines.length > 0) declChunks.push(lines);
     } else if (entry.tag === "Fn") {
       const lines = emitFnGo(
@@ -2186,8 +2737,7 @@ export function generateGoFromPrograms(
     }
   }
 
-  sharedFlags.needsReflect = sharedFlags.needsReflect || refCheckState.needsReflect;
-  sharedFlags.needsNatSub = sharedFlags.needsNatSub || refCheckState.needsNatSub;
+  mergeFlags(sharedFlags, refCheckState);
 
   const headerLines: string[] = [
     "// Code generated by Owl (hoo -> go). DO NOT EDIT.",
@@ -2205,11 +2755,37 @@ export function generateGoFromPrograms(
   headerLines.push("");
   headerLines.push(`package ${pkgName}`);
 
+  const imports: string[] = [];
+  if (sharedFlags.needsNatAdd || sharedFlags.needsNatMul) {
+    imports.push('"math/bits"');
+  }
   if (sharedFlags.needsReflect) {
+    imports.push('"reflect"');
+  }
+  if (imports.length === 1) {
     headerLines.push("");
-    headerLines.push(`import "reflect"`);
+    headerLines.push(`import ${imports[0]}`);
+  } else if (imports.length > 1) {
+    headerLines.push("");
+    headerLines.push("import (");
+    for (const imp of imports) {
+      headerLines.push(`\t${imp}`);
+    }
+    headerLines.push(")");
   }
 
+  if (sharedFlags.needsNatAdd) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlNatAdd_${fileSlug}(a, b uint64) uint64 {`,
+      "\tsum, carry := bits.Add64(a, b, 0)",
+      "\tif carry != 0 {",
+      '\t\tpanic("[Owl Arithmetic Overflow] uint64 addition overflow")',
+      "\t}",
+      "\treturn sum",
+      "}",
+    );
+  }
   if (sharedFlags.needsNatSub) {
     headerLines.push("");
     headerLines.push(
@@ -2218,6 +2794,66 @@ export function generateGoFromPrograms(
       "\t\treturn a - b",
       "\t}",
       "\treturn 0",
+      "}",
+    );
+  }
+  if (sharedFlags.needsNatMul) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlNatMul_${fileSlug}(a, b uint64) uint64 {`,
+      "\thi, lo := bits.Mul64(a, b)",
+      "\tif hi != 0 {",
+      '\t\tpanic("[Owl Arithmetic Overflow] uint64 multiplication overflow")',
+      "\t}",
+      "\treturn lo",
+      "}",
+    );
+  }
+  if (sharedFlags.needsIntAdd) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlIntAdd_${fileSlug}(a, b int64) int64 {`,
+      "\tif (b > 0 && a > (1<<63-1)-b) || (b < 0 && a < (-1<<63)-b) {",
+      '\t\tpanic("[Owl Arithmetic Overflow] int64 addition overflow")',
+      "\t}",
+      "\treturn a + b",
+      "}",
+    );
+  }
+  if (sharedFlags.needsIntSub) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlIntSub_${fileSlug}(a, b int64) int64 {`,
+      "\tif (b < 0 && a > (1<<63-1)+b) || (b > 0 && a < (-1<<63)+b) {",
+      '\t\tpanic("[Owl Arithmetic Overflow] int64 subtraction overflow")',
+      "\t}",
+      "\treturn a - b",
+      "}",
+    );
+  }
+  if (sharedFlags.needsIntNeg) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlIntNeg_${fileSlug}(a int64) int64 {`,
+      "\tif a == -1<<63 {",
+      '\t\tpanic("[Owl Arithmetic Overflow] int64 negation overflow")',
+      "\t}",
+      "\treturn -a",
+      "}",
+    );
+  }
+  if (sharedFlags.needsIntMul) {
+    headerLines.push("");
+    headerLines.push(
+      `func _owlIntMul_${fileSlug}(a, b int64) int64 {`,
+      "\tif a == 0 || b == 0 {",
+      "\t\treturn 0",
+      "\t}",
+      "\tres := a * b",
+      "\tif (a == -1 && b == -1<<63) || (b == -1 && a == -1<<63) || res/b != a {",
+      '\t\tpanic("[Owl Arithmetic Overflow] int64 multiplication overflow")',
+      "\t}",
+      "\treturn res",
       "}",
     );
   }
@@ -2334,7 +2970,7 @@ function hasCustomHooInlineDecl(dir: string): boolean {
   try {
     const files = fs
       .readdirSync(dir)
-      .filter((f) => f.endsWith(".go") && !f.endsWith(".gen.go"));
+      .filter((f) => f.endsWith(".go") && !isGeneratedGoFilename(f));
     for (const f of files) {
       const text = stripGoComments(fs.readFileSync(path.join(dir, f), "utf8"));
       if (/\bfunc\s+hooInline\s*\(/.test(text)) {
@@ -2382,6 +3018,7 @@ export function analyzeGoInlineRegions(
       }
     }
     const checkOptions: CheckOptions = {
+      moduleId: absPath,
       ...(modules.size > 0 ? { modules } : {}),
       importResolver,
     };

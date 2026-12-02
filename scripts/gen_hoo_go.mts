@@ -71,6 +71,7 @@ function collectDirTargets(
       } else if (
         entry.name.endsWith(".go") &&
         !entry.name.endsWith("_hoo.gen.go") &&
+        !entry.name.endsWith("_inline_hoo.gen.go") &&
         entry.name !== "hoo_inline.gen.go"
       ) {
         const src = fs.readFileSync(full, "utf8");

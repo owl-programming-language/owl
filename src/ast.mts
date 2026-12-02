@@ -315,12 +315,14 @@ export type CoreTerm =
   | {
       readonly tag: "EnumType";
       readonly enumName: string;
+      readonly enumId?: string;
       readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly typeArgs?: ReadonlyArray<CoreTerm>;
     }
   | {
       readonly tag: "EnumVal";
       readonly enumName: string;
+      readonly enumId?: string;
       readonly univArgs?: ReadonlyArray<LevelExpr>;
       readonly typeArgs?: ReadonlyArray<CoreTerm>;
       readonly variant: string;
@@ -329,6 +331,7 @@ export type CoreTerm =
   | {
       readonly tag: "Match";
       readonly enumName: string;
+      readonly enumId?: string;
       readonly typeArgs?: ReadonlyArray<CoreTerm>;
       readonly scrutinee: CoreTerm;
       readonly cases: ReadonlyArray<CoreMatchCase>;

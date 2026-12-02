@@ -66,7 +66,11 @@ export function analyzeHoo(
   };
   try {
     const decls = parseProgram(code);
-    const checked = checkProgram(decls, code, collector, options);
+    const mergedOptions: CheckOptions = {
+      ...options,
+      ...(docUri !== undefined && options?.moduleId === undefined ? { moduleId: docUri } : {}),
+    };
+    const checked = checkProgram(decls, code, collector, mergedOptions);
     const moduleInfo: ImportedModuleInfo = {
       checked,
       ...(docUri !== undefined ? { uri: docUri } : {}),

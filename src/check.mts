@@ -90,6 +90,7 @@ export interface ImportedModuleInfo {
 }
 
 export interface CheckOptions {
+  readonly moduleId?: string;
   readonly modules?: ReadonlyMap<string, ImportedModuleInfo>;
   readonly importResolver?: (specifier: string, span: Span) => ImportedModuleInfo;
 }
@@ -145,6 +146,7 @@ export interface RecCheckState {
 }
 
 export interface CheckCtx {
+  readonly moduleId: string;
   readonly globals: Map<string, GlobalEntry>;
   readonly enumDefs: Map<string, GlobalEnumDef>;
   readonly modules: ReadonlyMap<string, ImportedModuleInfo>;
@@ -168,12 +170,17 @@ export interface CheckedProgram {
   readonly laws: ReadonlyArray<LawCheckResult>;
 }
 
+let anonModuleCounter = 0;
+
 function emptyCtx(
   source: string,
   collector?: AnalysisCollector,
   modules: ReadonlyMap<string, ImportedModuleInfo> = new Map(),
+  moduleId?: string,
 ): CheckCtx {
+  const resolvedId = moduleId ?? `anon#${++anonModuleCounter}`;
   return {
+    moduleId: resolvedId,
     globals: new Map(),
     enumDefs: new Map(),
     modules,
@@ -200,6 +207,7 @@ function pushLocal(
   const tyCore = quote(level, ty);
   const fresh = makeNeutralVar(level, name, ty);
   return {
+    moduleId: ctx.moduleId,
     globals: ctx.globals,
     enumDefs: ctx.enumDefs,
     modules: ctx.modules,
@@ -500,6 +508,142 @@ function recordSigKey(fieldNames: ReadonlyArray<string>): string {
   return fieldNames.join(",");
 }
 
+function resolveEnumDef(
+  ctx: CheckCtx,
+  enumName: string,
+  enumId?: string,
+): GlobalEnumDef | undefined {
+  if (enumId !== undefined) {
+    const byId = ctx.enumDefs.get(enumId);
+    if (byId) return byId;
+  }
+  const gEnum = ctx.globals.get(enumName);
+  if (gEnum?.tag === "Enum") {
+    return gEnum;
+  }
+  return ctx.enumDefs.get(enumName);
+}
+
+function isTypeValue(val: Value): boolean {
+  switch (val.tag) {
+    case "VSort":
+    case "VPrimType":
+    case "VEnumType":
+    case "VRecordType":
+    case "VEqType":
+    case "VPi":
+      return true;
+    case "VNeutral":
+      return val.ty === null || val.ty.tag === "VSort";
+    default:
+      return false;
+  }
+}
+
+function inferNeutralValueType(ctx: CheckCtx, val: Value): VType | null {
+  if (val.tag !== "VNeutral") return null;
+  if (val.neu.tag === "NVar") {
+    return ctx.locals[val.neu.level]?.ty ?? val.ty;
+  }
+  if (val.ty !== null) {
+    return val.ty;
+  }
+  if (val.neu.tag === "NBin") {
+    const op = val.neu.op;
+    if (op === "+" || op === "-" || op === "*") {
+      return {
+        tag: "VPrimType",
+        kind: val.neu.domainKind === "Nat" || val.neu.domainKind === "Int" || val.neu.domainKind === "String"
+          ? val.neu.domainKind
+          : "Nat",
+      };
+    }
+    return { tag: "VPrimType", kind: "Bool" };
+  }
+  if (val.neu.tag === "NUnary") {
+    return { tag: "VPrimType", kind: val.neu.op === "!" ? "Bool" : "Int" };
+  }
+  return null;
+}
+
+function verifySynthesizedImplicitArg(
+  ctx: CheckCtx,
+  paramName: string,
+  expectedDom: VType,
+  val: Value,
+  span?: Span,
+): void {
+  if (expectedDom.tag === "VSort") {
+    if (!isTypeValue(val)) {
+      throw new OwlError(
+        "Type",
+        `Implicit type parameter '${paramName}' expects '${prettyValue(ctx.env.length, expectedDom, localNames(ctx))}', got non-type '${prettyValue(ctx.env.length, val, localNames(ctx))}'`,
+        ctx.source,
+        span,
+      );
+    }
+    if (val.tag === "VNeutral") {
+      const neuTy = inferNeutralValueType(ctx, val);
+      if (neuTy && neuTy.tag !== "VSort") {
+        throw new OwlError(
+          "Type",
+          `Implicit type parameter '${paramName}' expects '${prettyValue(ctx.env.length, expectedDom, localNames(ctx))}', got '${prettyValue(ctx.env.length, val, localNames(ctx))}' of type '${prettyValue(ctx.env.length, neuTy, localNames(ctx))}'`,
+          ctx.source,
+          span,
+        );
+      }
+      if (neuTy?.tag === "VSort" && !isSubType(ctx.env.length, neuTy, expectedDom)) {
+        throw new OwlError(
+          "Type",
+          `Universe mismatch for implicit parameter '${paramName}':\n  Expected: ${prettyValue(ctx.env.length, expectedDom, localNames(ctx))}\n  Actual:   ${prettyValue(ctx.env.length, neuTy, localNames(ctx))}`,
+          ctx.source,
+          span,
+        );
+      }
+      return;
+    }
+    const actualSort = makeVSort(typeOfTypeLevel(ctx, val));
+    if (!isSubType(ctx.env.length, actualSort, expectedDom)) {
+      throw new OwlError(
+        "Type",
+        `Universe mismatch for implicit parameter '${paramName}':\n  Expected: ${prettyValue(ctx.env.length, expectedDom, localNames(ctx))}\n  Actual:   ${prettyValue(ctx.env.length, actualSort, localNames(ctx))}`,
+        ctx.source,
+        span,
+      );
+    }
+    return;
+  }
+
+  let actualTy: VType | null = null;
+  if (val.tag === "VNat") actualTy = { tag: "VPrimType", kind: "Nat" };
+  else if (val.tag === "VInt") actualTy = { tag: "VPrimType", kind: "Int" };
+  else if (val.tag === "VBool") actualTy = { tag: "VPrimType", kind: "Bool" };
+  else if (val.tag === "VString") actualTy = { tag: "VPrimType", kind: "String" };
+  else if (val.tag === "VUnit") actualTy = { tag: "VPrimType", kind: "Unit" };
+  else if (val.tag === "VNeutral") actualTy = inferNeutralValueType(ctx, val);
+  else if (val.tag === "VEnumVal") {
+    if (
+      expectedDom.tag === "VEnumType" &&
+      (val.enumId ?? val.enumName) !== (expectedDom.enumId ?? expectedDom.enumName)
+    ) {
+      throw new OwlError(
+        "Type",
+        `Type mismatch for implicit parameter '${paramName}': expected enum '${expectedDom.enumName}', got '${val.enumName}'`,
+        ctx.source,
+        span,
+      );
+    }
+  }
+  if (actualTy && !isSubType(ctx.env.length, actualTy, expectedDom)) {
+    throw new OwlError(
+      "Type",
+      `Type mismatch for implicit parameter '${paramName}':\n  Expected: ${prettyValue(ctx.env.length, expectedDom, localNames(ctx))}\n  Actual:   ${prettyValue(ctx.env.length, actualTy, localNames(ctx))}`,
+      ctx.source,
+      span,
+    );
+  }
+}
+
 function isPropType(ctx: CheckCtx, ty: VType): boolean {
   return isZeroLevel(typeOfTypeLevel(ctx, ty));
 }
@@ -511,8 +655,7 @@ function typeOfTypeLevel(ctx: CheckCtx, ty: VType): LevelExpr {
     case "VPrimType":
       return { tag: "Lit", value: 1 };
     case "VEnumType": {
-      const gEnum = ctx.globals.get(ty.enumName);
-      const enumDef = gEnum?.tag === "Enum" ? gEnum : ctx.enumDefs.get(ty.enumName);
+      const enumDef = resolveEnumDef(ctx, ty.enumName, ty.enumId);
       if (!enumDef) return { tag: "Lit", value: 1 };
       const base = enumDef.sortLevelExpr ?? { tag: "Lit" as const, value: enumDef.sortLevel };
       const uSubst = buildUnivSubst(enumDef.univParams, ty.univArgs);
@@ -549,6 +692,12 @@ function typeOfTypeLevel(ctx: CheckCtx, ty: VType): LevelExpr {
       return piSortLevel(domLevel, codLevel);
     }
     default:
+      if (ty.tag === "VNeutral") {
+        const neuTy = inferNeutralValueType(ctx, ty);
+        if (neuTy?.tag === "VSort") {
+          return levelOfSort(neuTy);
+        }
+      }
       return { tag: "Lit", value: 1 };
   }
 }
@@ -660,8 +809,11 @@ function checkIsType(
   );
 }
 
-function isDefinitelyContradictory(eqTy: Value): string | null {
+function isDefinitelyContradictory(ctx: CheckCtx, eqTy: Value): string | null {
   if (eqTy.tag !== "VEqType") {
+    return null;
+  }
+  if (isPropType(ctx, eqTy.ty)) {
     return null;
   }
   const { left, right } = eqTy;
@@ -686,7 +838,9 @@ function isDefinitelyContradictory(eqTy: Value): string | null {
   if (
     left.tag === "VEnumVal" &&
     right.tag === "VEnumVal" &&
-    left.enumName === right.enumName &&
+    !left.isProp &&
+    !right.isProp &&
+    (left.enumId ?? left.enumName) === (right.enumId ?? right.enumName) &&
     left.variant !== right.variant
   ) {
     return `${left.enumName}.${left.variant} === ${right.enumName}.${right.variant}`;
@@ -712,6 +866,7 @@ function replaceQuotedTerm(target: CoreTerm, from: CoreTerm, to: CoreTerm): Core
         ? {
             tag: "EnumType",
             enumName: target.enumName,
+            ...(target.enumId !== undefined ? { enumId: target.enumId } : {}),
             typeArgs: target.typeArgs.map((a) => replaceQuotedTerm(a, from, to)),
           }
         : target;
@@ -763,6 +918,8 @@ function replaceQuotedTerm(target: CoreTerm, from: CoreTerm, to: CoreTerm): Core
       return {
         tag: "EnumVal",
         enumName: target.enumName,
+        ...(target.enumId !== undefined ? { enumId: target.enumId } : {}),
+        ...(target.univArgs ? { univArgs: target.univArgs } : {}),
         ...(target.typeArgs
           ? { typeArgs: target.typeArgs.map((a) => replaceQuotedTerm(a, from, to)) }
           : {}),
@@ -871,6 +1028,7 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
       );
     }
     const nextCtx: CheckCtx = {
+      moduleId: ctx.moduleId,
       globals: ctx.globals,
       enumDefs: ctx.enumDefs,
       modules: ctx.modules,
@@ -1069,10 +1227,10 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
 
   if (expr.tag === "Linear") {
     recordProofState(ctx, expr.span, "by linear", expected);
-    if (expected.tag !== "VEqType" && !(expected.tag === "VPrimType" && expected.kind === "Bool")) {
+    if (expected.tag !== "VEqType") {
       throw new OwlError(
         "Proof",
-        `'linear' requires a Prop / arithmetic goal, got '${prettyValue(ctx.env.length, expected, localNames(ctx))}'`,
+        `'linear' requires an equality / boolean proposition goal, got '${prettyValue(ctx.env.length, expected, localNames(ctx))}'`,
         ctx.source,
         expr.span,
       );
@@ -1126,7 +1284,7 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
   if (expr.tag === "Absurd") {
     recordProofState(ctx, expr.span, "absurd", expected);
     const p = infer(ctx, expr.proof);
-    const contradiction = isDefinitelyContradictory(p.ty);
+    const contradiction = isDefinitelyContradictory(ctx, p.ty);
     if (contradiction === null) {
       throw new OwlError(
         "Proof",
@@ -1140,6 +1298,14 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
 
   if (expr.tag === "Rewrite") {
     recordProofState(ctx, expr.span, "rewrite", expected);
+    if (!isPropType(ctx, expected)) {
+      throw new OwlError(
+        "Proof",
+        `'rewrite' requires a Prop goal, got '${prettyValue(ctx.env.length, expected, localNames(ctx))}'`,
+        ctx.source,
+        expr.span,
+      );
+    }
     const eqRes = infer(ctx, expr.eqProof);
     if (eqRes.ty.tag !== "VEqType") {
       throw new OwlError("Proof", "'rewrite' requires an equality proof", ctx.source, expr.eqProof.span);
@@ -1215,6 +1381,7 @@ function refineCtxAtLevel(ctx: CheckCtx, level: number, refinedVal: Value): Chec
     }
   }
   const nextCtx: CheckCtx = {
+    moduleId: ctx.moduleId,
     globals: ctx.globals,
     enumDefs: ctx.enumDefs,
     modules: ctx.modules,
@@ -1393,8 +1560,7 @@ function isVarStrictlyPositive(
         if (visited.has(term.enumName)) {
           return false;
         }
-        const gOther = ctx.globals.get(term.enumName);
-        const otherDef = gOther?.tag === "Enum" ? gOther : ctx.enumDefs.get(term.enumName);
+        const otherDef = resolveEnumDef(ctx, term.enumName, term.enumId);
         if (!otherDef || m >= otherDef.params.length) {
           return false;
         }
@@ -1458,8 +1624,7 @@ function checkStrictlyPositive(
   switch (term.tag) {
     case "EnumType":
       if (targetNames.has(term.enumName)) {
-        const gTarget = ctx.globals.get(term.enumName);
-        const targetDef = gTarget?.tag === "Enum" ? gTarget : ctx.enumDefs.get(term.enumName);
+        const targetDef = resolveEnumDef(ctx, term.enumName, term.enumId);
         const tParamCount = targetDef ? targetDef.params.length : 0;
         const tIndexCount = targetDef ? targetDef.indices.length : 0;
         const args = term.typeArgs ?? [];
@@ -1500,8 +1665,7 @@ function checkStrictlyPositive(
 
       // Nested inductive occurrence: verify container parameter is strictly positive, then recurse!
       const args = term.typeArgs ?? [];
-      const gOther = ctx.globals.get(term.enumName);
-      const otherDef = gOther?.tag === "Enum" ? gOther : ctx.enumDefs.get(term.enumName);
+      const otherDef = resolveEnumDef(ctx, term.enumName, term.enumId);
       for (let k = 0; k < args.length; k++) {
         const arg = args[k]!;
         if (!mentionsAnyInductive(targetNames, arg)) {
@@ -1989,10 +2153,12 @@ function buildEnumVariantFromArgs(
     );
     const fullTypeArgs = [...paramArgs, ...retIdxVals];
     const fullTypeArgCores = fullTypeArgs.map((a) => quote(depth, a));
+      const enumIdField = enumDef.enumId !== undefined ? { enumId: enumDef.enumId } : {};
     return {
       term: {
         tag: "EnumVal",
         enumName: enumDef.name,
+        ...enumIdField,
         ...univCoreField,
         ...(fullTypeArgCores.length > 0 ? { typeArgs: fullTypeArgCores } : {}),
         variant: variant.name,
@@ -2001,6 +2167,7 @@ function buildEnumVariantFromArgs(
       ty: {
         tag: "VEnumType",
         enumName: enumDef.name,
+        ...enumIdField,
         ...univCoreField,
         typeArgs: fullTypeArgs,
         ...(isProp ? { isProp: true } : {}),
@@ -2025,9 +2192,11 @@ function buildEnumVariantFromArgs(
     ...paramArgs.map((a) => quote(depth + n, a)),
     ...retIdxCores,
   ];
+  const enumIdField = enumDef.enumId !== undefined ? { enumId: enumDef.enumId } : {};
   let ctorTerm: CoreTerm = {
     tag: "EnumVal",
     enumName: enumDef.name,
+    ...enumIdField,
     ...univCoreField,
     ...(fullRetArgCores.length > 0 ? { typeArgs: fullRetArgCores } : {}),
     variant: variant.name,
@@ -2040,6 +2209,7 @@ function buildEnumVariantFromArgs(
   let ctorTyCore: CoreTerm = {
     tag: "EnumType",
     enumName: enumDef.name,
+    ...enumIdField,
     ...univCoreField,
     ...(fullRetArgCores.length > 0 ? { typeArgs: fullRetArgCores } : {}),
   };
@@ -2370,6 +2540,12 @@ function tryElaborateSpine(
     const evalFinal = (evalEnv: ReadonlyArray<Value>, core: CoreTerm): Value =>
       evalCore(evalEnv, ctx.globals, finalUSubst ? substUnivInCore(core, finalUSubst) : core);
 
+    for (let i = 0; i < enumDef.params.length; i++) {
+      const p = enumDef.params[i]!;
+      const domVal = evalFinal(finalParamArgs.slice(0, i), p.ty);
+      verifySynthesizedImplicitArg(ctx, p.name, domVal, finalParamArgs[i]!, expr.span);
+    }
+
     const finalAllFieldVals: Value[] = [];
     const elabFields: Array<{ readonly name: string; readonly val: CoreTerm; readonly erased?: boolean }> = [];
     let finalImplIdx = 0;
@@ -2385,6 +2561,8 @@ function tryElaborateSpine(
             expr.span,
           );
         }
+        const fDomVal = evalFinal([...finalParamArgs, ...finalAllFieldVals], f.ty);
+        verifySynthesizedImplicitArg(ctx, f.name, fDomVal, s, expr.span);
         finalAllFieldVals.push(s);
         elabFields.push({
           name: f.name,
@@ -2412,6 +2590,7 @@ function tryElaborateSpine(
       : (enumDef.sortLevelExpr ?? { tag: "Lit" as const, value: enumDef.sortLevel });
     const isProp = finalSortLE.tag === "Lit" && finalSortLE.value === 0;
     const univCoreField = finalUnivArgs.length > 0 ? { univArgs: finalUnivArgs } : {};
+    const enumIdField = enumDef.enumId !== undefined ? { enumId: enumDef.enumId } : {};
 
     recordHover(
       ctx,
@@ -2435,6 +2614,7 @@ function tryElaborateSpine(
       term: {
         tag: "EnumVal",
         enumName: enumDef.name,
+        ...enumIdField,
         ...univCoreField,
         ...(finalTypeArgs.length > 0 ? { typeArgs: finalTypeArgs.map((a) => quote(ctx.env.length, a)) } : {}),
         variant: variant.name,
@@ -2443,6 +2623,7 @@ function tryElaborateSpine(
       ty: {
         tag: "VEnumType",
         enumName: enumDef.name,
+        ...enumIdField,
         ...univCoreField,
         typeArgs: finalTypeArgs,
         ...(isProp ? { isProp: true } : {}),
@@ -2759,6 +2940,13 @@ function tryElaborateSpine(
   const finalUSubst = buildUnivSubst(targetUnivParams, finalUnivArgs);
   const evalFinal = (evalEnv: ReadonlyArray<Value>, core: CoreTerm): Value =>
     evalCore(evalEnv, evalGlobals, finalUSubst ? substUnivInCore(core, finalUSubst) : core);
+
+  for (let i = 0; i < implicitParams.length; i++) {
+    const p = implicitParams[i]!;
+    const domVal = evalFinal(finalImplicitVals.slice(0, i), p.ty);
+    verifySynthesizedImplicitArg(ctx, p.name, domVal, finalImplicitVals[i]!, expr.span);
+  }
+
   const univCoreField = finalUnivArgs.length > 0 ? { univArgs: finalUnivArgs } : {};
 
   if (modHoverInfo) {
@@ -2794,6 +2982,7 @@ function tryElaborateSpine(
       term: {
         tag: "EnumType",
         enumName: targetEnumCtorDef.name,
+        ...(targetEnumCtorDef.enumId !== undefined ? { enumId: targetEnumCtorDef.enumId } : {}),
         ...univCoreField,
         ...(allArgCores.length > 0 ? { typeArgs: allArgCores } : {}),
       },
@@ -2889,14 +3078,25 @@ function refineOneIndexPair(
   if (sPred !== null && cPred !== null) {
     return refineOneIndexPair(ctx, sPred, cPred, scrutDepth);
   }
-  if (sIdx.tag === "VEnumType" && cIdx.tag === "VEnumType" && sIdx.enumName === cIdx.enumName) {
+  if (
+    sIdx.tag === "VEnumType" &&
+    cIdx.tag === "VEnumType" &&
+    (sIdx.enumId ?? sIdx.enumName) === (cIdx.enumId ?? cIdx.enumName)
+  ) {
     let cur = ctx;
     for (let i = 0; i < sIdx.typeArgs.length && i < cIdx.typeArgs.length; i++) {
       cur = refineOneIndexPair(cur, sIdx.typeArgs[i]!, cIdx.typeArgs[i]!, scrutDepth);
     }
     return cur;
   }
-  if (sIdx.tag === "VEnumVal" && cIdx.tag === "VEnumVal" && sIdx.enumName === cIdx.enumName && sIdx.variant === cIdx.variant) {
+  if (
+    sIdx.tag === "VEnumVal" &&
+    cIdx.tag === "VEnumVal" &&
+    !sIdx.isProp &&
+    !cIdx.isProp &&
+    (sIdx.enumId ?? sIdx.enumName) === (cIdx.enumId ?? cIdx.enumName) &&
+    sIdx.variant === cIdx.variant
+  ) {
     let cur = ctx;
     for (let i = 0; i < sIdx.fields.length && i < cIdx.fields.length; i++) {
       cur = refineOneIndexPair(cur, sIdx.fields[i]!.val, cIdx.fields[i]!.val, scrutDepth);
@@ -2934,6 +3134,7 @@ function checkMatch(
   expr: Extract<SurfaceExpr, { tag: "Match" }>,
   expected: VType | null,
 ): { readonly term: CoreTerm; readonly ty: VType } {
+  const outerExpected = expected;
   const scrut = infer(ctx, expr.scrutinee);
   const scrutBinding = expr.scrutinee.tag === "Var" ? findLocalBinding(ctx, expr.scrutinee.name) : undefined;
   const inheritedSubtermParam = scrutBinding
@@ -2941,9 +3142,36 @@ function checkMatch(
     : undefined;
   const scrutineeLevel =
     scrut.term.tag === "Var" ? ctx.env.length - 1 - scrut.term.index : -1;
+  const scrutVal = evalCore(ctx.env, ctx.globals, scrut.term);
 
   // Nat induction / recursion match (`case 0n => ...` / `case Zero => ...`, `case Succ(k) => ...`)
   if (scrut.ty.tag === "VPrimType" && scrut.ty.kind === "Nat") {
+    let natMotiveTerm: CoreTerm | null = null;
+    if (expr.returnMotive !== undefined) {
+      const asName = expr.asName ?? "_";
+      if (expr.asSpan) {
+        recordHover(
+          ctx,
+          expr.asSpan,
+          hooBlock(`(match) ${asName}: Nat`),
+          expr.asSpan,
+        );
+      }
+      const motiveCtx = pushLocal(ctx, asName, scrut.ty, false, expr.asSpan, { kind: "match" });
+      const mRes = checkIsType(motiveCtx, expr.returnMotive);
+      natMotiveTerm = mRes.term;
+      const motiveAtScrut = evalCore([...ctx.env, scrutVal], ctx.globals, natMotiveTerm);
+      if (outerExpected !== null && !isSubType(ctx.env.length, motiveAtScrut, outerExpected)) {
+        throw new OwlError(
+          "Type",
+          `Match return motive type mismatch:\n  Expected: ${prettyValue(ctx.env.length, outerExpected, localNames(ctx))}\n  Actual:   ${prettyValue(ctx.env.length, motiveAtScrut, localNames(ctx))}`,
+          ctx.source,
+          expr.returnMotive.span ?? expr.span,
+        );
+      }
+      expected = motiveAtScrut;
+    }
+
     const coveredNat = new Set<string>();
     const coreCases: CoreMatchCase[] = [];
     let inferredBranchTy: VType | null = expected;
@@ -2971,6 +3199,7 @@ function checkMatch(
       coveredNat.add(c.variant);
 
       let branchCtx = ctx;
+      let branchNatVal: Value;
       if (c.variant === "Zero") {
         if (c.bindings.length !== 0) {
           throw new OwlError("Type", `Nat 'Zero' case expects 0 bindings, got ${c.bindings.length}`, ctx.source, c.span);
@@ -2978,8 +3207,9 @@ function checkMatch(
         if (c.variantSpan) {
           recordHover(ctx, c.variantSpan, hooBlock("0n : Nat"), c.variantSpan);
         }
+        branchNatVal = { tag: "VNat", value: 0n };
         if (scrutineeLevel >= 0) {
-          branchCtx = refineCtxAtLevel(branchCtx, scrutineeLevel, { tag: "VNat", value: 0n });
+          branchCtx = refineCtxAtLevel(branchCtx, scrutineeLevel, branchNatVal);
         }
       } else {
         if (c.bindings.length !== 1) {
@@ -3002,14 +3232,21 @@ function checkMatch(
           { kind: "pattern", ...(inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : {}) },
         );
         const kVar = branchCtx.env[branchCtx.env.length - 1]!;
+        branchNatVal = evalBin("+", "Nat", kVar, { tag: "VNat", value: 1n });
         if (scrutineeLevel >= 0) {
-          const succVal = evalBin("+", "Nat", kVar, { tag: "VNat", value: 1n });
-          branchCtx = refineCtxAtLevel(branchCtx, scrutineeLevel, succVal);
+          branchCtx = refineCtxAtLevel(branchCtx, scrutineeLevel, branchNatVal);
         }
       }
 
       let bodyCore: CoreTerm;
-      if (inferredBranchTy !== null) {
+      if (natMotiveTerm !== null) {
+        const refinedExpected = evalCore(
+          [...branchCtx.env.slice(0, ctx.env.length), branchNatVal],
+          ctx.globals,
+          natMotiveTerm,
+        );
+        bodyCore = check(branchCtx, c.body, refinedExpected);
+      } else if (inferredBranchTy !== null) {
         const expectedAtParent = quote(ctx.env.length, inferredBranchTy);
         const refinedExpected = evalCore(branchCtx.env.slice(0, ctx.env.length), ctx.globals, expectedAtParent);
         bodyCore = check(branchCtx, c.body, refinedExpected);
@@ -3059,13 +3296,11 @@ function checkMatch(
   }
 
   const enumName = scrut.ty.enumName;
-  const gEnum = ctx.globals.get(enumName);
-  const enumDef = gEnum?.tag === "Enum" ? gEnum : ctx.enumDefs.get(enumName);
+  const enumDef = resolveEnumDef(ctx, enumName, scrut.ty.enumId);
   if (!enumDef) {
     throw new OwlError("Type", `Unknown enum '${enumName}'`, ctx.source, expr.scrutinee.span);
   }
 
-  const scrutVal = evalCore(ctx.env, ctx.globals, scrut.term);
   let motiveInfo: { readonly term: CoreTerm; readonly sortLevel: number } | null = null;
   if (expr.returnMotive !== undefined) {
     const asName = expr.asName ?? "_";
@@ -3080,7 +3315,16 @@ function checkMatch(
     const motiveCtx = pushLocal(ctx, asName, scrut.ty, isPropType(ctx, scrut.ty), expr.asSpan, { kind: "match" });
     const mRes = checkIsType(motiveCtx, expr.returnMotive);
     motiveInfo = { term: mRes.term, sortLevel: mRes.sortLevel };
-    expected = evalCore([...ctx.env, scrutVal], ctx.globals, mRes.term);
+    const motiveAtScrut = evalCore([...ctx.env, scrutVal], ctx.globals, mRes.term);
+    if (outerExpected !== null && !isSubType(ctx.env.length, motiveAtScrut, outerExpected)) {
+      throw new OwlError(
+        "Type",
+        `Match return motive type mismatch:\n  Expected: ${prettyValue(ctx.env.length, outerExpected, localNames(ctx))}\n  Actual:   ${prettyValue(ctx.env.length, motiveAtScrut, localNames(ctx))}`,
+        ctx.source,
+        expr.returnMotive.span ?? expr.span,
+      );
+    }
+    expected = motiveAtScrut;
   }
 
   if (!canEliminateEnumIntoTarget(ctx, scrut.ty, enumDef) && expected !== null && !isPropType(ctx, expected)) {
@@ -3293,6 +3537,7 @@ function checkMatch(
     const refinedEnumVal: Value = {
       tag: "VEnumVal",
       enumName,
+      ...(enumDef.enumId !== undefined ? { enumId: enumDef.enumId } : {}),
       ...(scrutUnivArgs && scrutUnivArgs.length > 0 ? { univArgs: scrutUnivArgs } : {}),
       variant: vDef.name,
       fields: refinedFieldVars,
@@ -3380,11 +3625,12 @@ function checkMatch(
     term: {
       tag: "Match",
       enumName,
+      ...(enumDef.enumId !== undefined ? { enumId: enumDef.enumId } : {}),
       ...(enumTypeArgs.length > 0 ? { typeArgs: enumTypeArgs.map((a) => quote(ctx.env.length, a)) } : {}),
       scrutinee: scrut.term,
       cases: coreCases,
     },
-    ty: inferredBranchTy ?? { tag: "VPrimType", kind: "Unit" },
+    ty: inferredBranchTy ?? expected ?? { tag: "VPrimType", kind: "Unit" },
   };
 }
 
@@ -3571,7 +3817,11 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             };
           }
           return {
-            term: { tag: "EnumType", enumName: expr.name },
+            term: {
+              tag: "EnumType",
+              enumName: g.name,
+              ...(g.enumId !== undefined ? { enumId: g.enumId } : {}),
+            },
             ty: { tag: "VSort", level: g.sortLevel },
           };
         }
@@ -3697,6 +3947,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
         );
       }
       const nextCtx: CheckCtx = {
+        moduleId: ctx.moduleId,
         globals: ctx.globals,
         enumDefs: ctx.enumDefs,
         modules: ctx.modules,
@@ -3965,7 +4216,11 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
               };
             }
             return {
-              term: { tag: "EnumType", enumName: entry.name },
+              term: {
+                tag: "EnumType",
+                enumName: entry.name,
+                ...(entry.enumId !== undefined ? { enumId: entry.enumId } : {}),
+              },
               ty: { tag: "VSort", level: entry.sortLevel },
             };
           }
@@ -4015,8 +4270,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       if (targetRes.ty.tag === "VSort") {
         const typeVal = evalCore(ctx.env, ctx.globals, targetRes.term);
         if (typeVal.tag === "VEnumType") {
-          const gEnum = ctx.globals.get(typeVal.enumName);
-          const enumDef = gEnum?.tag === "Enum" ? gEnum : ctx.enumDefs.get(typeVal.enumName);
+          const enumDef = resolveEnumDef(ctx, typeVal.enumName, typeVal.enumId);
           if (!enumDef) {
             throw new OwlError("Type", `Unknown enum '${typeVal.enumName}'`, ctx.source, expr.target.span);
           }
@@ -4252,6 +4506,14 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           expr.proof.span,
         );
       }
+      if (isPropType(ctx, p.ty.ty)) {
+        throw new OwlError(
+          "Proof",
+          `Cannot apply 'injection' to an equality of Prop proofs (proof irrelevance)`,
+          ctx.source,
+          expr.span,
+        );
+      }
       if (p.ty.ty.tag === "VPrimType" && p.ty.ty.kind === "Nat") {
         const lPred = extractNatPred(p.ty.left);
         const rPred = extractNatPred(p.ty.right);
@@ -4265,30 +4527,44 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       if (
         p.ty.left.tag === "VEnumVal" &&
         p.ty.right.tag === "VEnumVal" &&
-        p.ty.left.enumName === p.ty.right.enumName &&
+        !p.ty.left.isProp &&
+        !p.ty.right.isProp &&
+        (p.ty.left.enumId ?? p.ty.left.enumName) === (p.ty.right.enumId ?? p.ty.right.enumName) &&
         p.ty.left.variant === p.ty.right.variant
       ) {
         const enumName = p.ty.left.enumName;
         const variantName = p.ty.left.variant;
-        const gEnum = ctx.globals.get(enumName);
-        const enumDef = gEnum?.tag === "Enum" ? gEnum : ctx.enumDefs.get(enumName);
+        const enumDef = resolveEnumDef(ctx, enumName, p.ty.left.enumId);
         const vDef = enumDef?.variants.find((v) => v.name === variantName);
         const fieldDef = vDef?.fields[expr.fieldIndex];
         const lField = p.ty.left.fields[expr.fieldIndex];
         const rField = p.ty.right.fields[expr.fieldIndex];
-        if (enumDef && fieldDef && lField && rField) {
+        if (enumDef && enumDef.sortLevel > 0 && fieldDef && lField && rField) {
           const typeArgs = p.ty.ty.tag === "VEnumType" ? p.ty.ty.typeArgs : [];
           const univArgs = p.ty.ty.tag === "VEnumType" ? p.ty.ty.univArgs : undefined;
           const uSubst = buildUnivSubst(enumDef.univParams, univArgs);
           const fTyCore = uSubst ? substUnivInCore(fieldDef.ty, uSubst) : fieldDef.ty;
-          const fieldEnv = [
+          const fieldEnvLeft = [
             ...typeArgs.slice(0, enumDef.params.length),
             ...p.ty.left.fields.slice(0, expr.fieldIndex).map((f) => f.val),
           ];
-          const fieldTy = evalCore(fieldEnv, ctx.globals, fTyCore);
+          const fieldEnvRight = [
+            ...typeArgs.slice(0, enumDef.params.length),
+            ...p.ty.right.fields.slice(0, expr.fieldIndex).map((f) => f.val),
+          ];
+          const fieldTyLeft = evalCore(fieldEnvLeft, ctx.globals, fTyCore);
+          const fieldTyRight = evalCore(fieldEnvRight, ctx.globals, fTyCore);
+          if (!conv(ctx.env.length, fieldTyLeft, fieldTyRight)) {
+            throw new OwlError(
+              "Proof",
+              `Cannot apply 'injection' to dependent field #${expr.fieldIndex} when preceding fields differ in type`,
+              ctx.source,
+              expr.span,
+            );
+          }
           return {
             term: { tag: "Proof", kind: "Injection" },
-            ty: { tag: "VEqType", ty: fieldTy, left: lField.val, right: rField.val },
+            ty: { tag: "VEqType", ty: fieldTyLeft, left: lField.val, right: rField.val },
           };
         }
       }
@@ -4424,7 +4700,12 @@ function bindImportedItems(
 
     ctx.globals.set(item.local, entry);
     if (entry.tag === "Enum") {
-      ctx.enumDefs.set(entry.name, entry);
+      if (entry.enumId) {
+        ctx.enumDefs.set(entry.enumId, entry);
+      }
+      if (!ctx.enumDefs.has(entry.name)) {
+        ctx.enumDefs.set(entry.name, entry);
+      }
     }
 
     const remoteDefSpan = mod.defSpans?.get(item.imported);
@@ -4620,10 +4901,12 @@ function prepareEnumHeader(
   let typeCtorTy: Value | undefined;
   let typeCtorTerm: CoreTerm | undefined;
   let typeCtorTyCore: CoreTerm | undefined;
+  const enumId = `${ctx.moduleId}::${decl.name}`;
   if (allHeaderBinders.length > 0) {
     let ctorTerm: CoreTerm = {
       tag: "EnumType",
       enumName: decl.name,
+      enumId,
       ...(univParamExprs ? { univArgs: univParamExprs } : {}),
       typeArgs: allHeaderBinders.map((_, idx) => ({
         tag: "Var",
@@ -4646,6 +4929,7 @@ function prepareEnumHeader(
   const prelimEnumDef: GlobalEnumDef = {
     tag: "Enum",
     name: decl.name,
+    enumId,
     ...(decl.univParams && decl.univParams.length > 0 ? { univParams: decl.univParams } : {}),
     params: enumParams,
     indices: enumIndices,
@@ -4812,6 +5096,7 @@ function finalizeEnumDeclVariants(
   return {
     tag: "Enum",
     name: decl.name,
+    enumId: header.prelimEnumDef.enumId!,
     ...(decl.univParams && decl.univParams.length > 0 ? { univParams: decl.univParams } : {}),
     params: enumParams,
     indices: enumIndices,
@@ -4887,12 +5172,15 @@ export function checkProgram(
   options?: CheckOptions,
 ): CheckedProgram {
   const modules = options?.modules ?? new Map<string, ImportedModuleInfo>();
-  const ctx = emptyCtx(source, collector, modules);
+  const ctx = emptyCtx(source, collector, modules, options?.moduleId);
   const declOrder: string[] = [];
   const laws: LawCheckResult[] = [];
 
   for (const [modName, mod] of modules) {
     for (const [eName, eVal] of mod.checked.enumDefs) {
+      if (eVal.enumId && !ctx.enumDefs.has(eVal.enumId)) {
+        ctx.enumDefs.set(eVal.enumId, eVal);
+      }
       if (!ctx.enumDefs.has(eName)) {
         ctx.enumDefs.set(eName, eVal);
       }
@@ -4973,6 +5261,9 @@ export function checkProgram(
             );
           }
           for (const [eName, eVal] of mod.checked.enumDefs) {
+            if (eVal.enumId && !ctx.enumDefs.has(eVal.enumId)) {
+              ctx.enumDefs.set(eVal.enumId, eVal);
+            }
             if (!ctx.enumDefs.has(eName)) {
               ctx.enumDefs.set(eName, eVal);
             }
@@ -5059,16 +5350,25 @@ export function checkProgram(
           const header = prepareEnumHeader(ctx, decl, source);
           ctx.globals.set(decl.name, header.prelimEnumDef);
           ctx.enumDefs.set(decl.name, header.prelimEnumDef);
+          if (header.prelimEnumDef.enumId) {
+            ctx.enumDefs.set(header.prelimEnumDef.enumId, header.prelimEnumDef);
+          }
           let enumDef: GlobalEnumDef;
           try {
             enumDef = finalizeEnumDeclVariants(ctx, header, new Set([decl.name]), source, collector);
           } catch (enumErr) {
             ctx.globals.delete(decl.name);
             ctx.enumDefs.delete(decl.name);
+            if (header.prelimEnumDef.enumId) {
+              ctx.enumDefs.delete(header.prelimEnumDef.enumId);
+            }
             throw enumErr;
           }
           ctx.globals.set(decl.name, enumDef);
           ctx.enumDefs.set(decl.name, enumDef);
+          if (enumDef.enumId) {
+            ctx.enumDefs.set(enumDef.enumId, enumDef);
+          }
           declOrder.push(decl.name);
           recordHover(
             ctx,
@@ -5199,8 +5499,8 @@ export function checkProgram(
               decl.nameSpan,
             );
           } catch (proofErr) {
+            ctx.globals.delete(decl.name);
             if (collector && proofErr instanceof OwlError) {
-              declOrder.push(decl.name);
               recordHover(
                 ctx,
                 decl.nameSpan,
@@ -5213,7 +5513,6 @@ export function checkProgram(
                 span: proofErr.span ?? decl.nameSpan ?? decl.span,
               });
             } else {
-              ctx.globals.delete(decl.name);
               throw proofErr;
             }
           }
@@ -5254,6 +5553,9 @@ export function checkProgram(
               headers.push(h);
               ctx.globals.set(ed.name, h.prelimEnumDef);
               ctx.enumDefs.set(ed.name, h.prelimEnumDef);
+              if (h.prelimEnumDef.enumId) {
+                ctx.enumDefs.set(h.prelimEnumDef.enumId, h.prelimEnumDef);
+              }
             }
             const finalized: GlobalEnumDef[] = [];
             try {
@@ -5265,6 +5567,11 @@ export function checkProgram(
                 ctx.globals.delete(ed.name);
                 ctx.enumDefs.delete(ed.name);
               }
+              for (const h of headers) {
+                if (h.prelimEnumDef.enumId) {
+                  ctx.enumDefs.delete(h.prelimEnumDef.enumId);
+                }
+              }
               throw enumErr;
             }
             for (let i = 0; i < headers.length; i++) {
@@ -5272,6 +5579,9 @@ export function checkProgram(
               const def = finalized[i]!;
               ctx.globals.set(def.name, def);
               ctx.enumDefs.set(def.name, def);
+              if (def.enumId) {
+                ctx.enumDefs.set(def.enumId, def);
+              }
               declOrder.push(def.name);
               recordHover(
                 ctx,
@@ -5399,7 +5709,12 @@ export function checkProgram(
               declOrder.push(fnDecl.name);
             }
 
-            // Phase 2: Check laws in the mutual block (re-evaluate goals against finalized mutual functions)
+            // Phase 2: Check all laws in the mutual block (collecting all calls before committing)
+            const pendingLaws: Array<{
+              readonly lawDecl: Extract<SurfaceDecl, { tag: "LawDecl" }>;
+              readonly item: (typeof lawItems)[number];
+              readonly lawDef: GlobalLawDef;
+            }> = [];
             for (const item of lawItems) {
               const lawDecl = item.decl as Extract<SurfaceDecl, { tag: "LawDecl" }>;
               const recState: RecCheckState = {
@@ -5428,7 +5743,6 @@ export function checkProgram(
               }
               const refreshedGoalVal = evalCore(lawInnerCtx.env, ctx.globals, item.header.retTypeCore);
               check(lawInnerCtx, lawDecl.proof, refreshedGoalVal);
-              const goalDisplay = formatTypeCode(lawInnerCtx, refreshedGoalVal);
               const lawDef: GlobalLawDef = {
                 tag: "Law",
                 name: lawDecl.name,
@@ -5438,6 +5752,17 @@ export function checkProgram(
                 fullType: item.header.fullTypeCore,
                 moduleGlobals: finalMutualGlobals,
               };
+              pendingLaws.push({ lawDecl, item, lawDef });
+            }
+
+            // Verify global structural termination across BOTH fn and law mutual calls before committing laws
+            solveMutualRecParams(
+              preparedFns.map((p) => ({ name: p.decl.name, totalParams: p.header.paramDefs.length })),
+              mutualCalls,
+              source,
+            );
+
+            for (const { lawDecl, item, lawDef } of pendingLaws) {
               finalMutualGlobals.set(lawDecl.name, lawDef);
               ctx.globals.set(lawDecl.name, lawDef);
               laws.push({ name: lawDecl.name, goal: item.header.retTypeCore });
@@ -5447,14 +5772,11 @@ export function checkProgram(
                 formatLawHover(lawDecl.name, lawDecl.univParams, item.header.paramDefs, item.header.retTypeCore, "verified"),
                 lawDecl.nameSpan,
               );
-              void goalDisplay;
               declOrder.push(lawDecl.name);
             }
           } catch (mutualErr) {
-            if (!collector) {
-              for (const d of decl.decls) {
-                ctx.globals.delete(d.name);
-              }
+            for (const d of decl.decls) {
+              ctx.globals.delete(d.name);
             }
             throw mutualErr;
           }

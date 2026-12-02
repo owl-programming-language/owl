@@ -120,12 +120,12 @@ test("standalone .hoo compiles Option(T) and List(T) to idiomatic Go 1.18+ gener
   });
   assert.match(optRes.goCode, /^package stdopt$/m);
   assert.match(optRes.goCode, /^import "reflect"$/m);
-  assert.match(optRes.goCode, /type Option\[T any\] interface/);
+  assert.match(optRes.goCode, /type Option\[T any\] interface \{\n\tisOption\(T\)\n\}/);
   assert.match(optRes.goCode, /func NewOptionSome\[T any\]\(value T\) Option\[T\]/);
   assert.match(optRes.goCode, /type UnwrapSomeProof\[T any\] struct/);
   assert.match(optRes.goCode, /func CheckUnwrapSome\[T any\]\(opt Option\[T\]\) \(UnwrapSomeProof\[T\], bool\)/);
   assert.match(optRes.goCode, /func TryUnwrapSome\[T any\]\(opt Option\[T\]\) \(T, bool\)/);
-  assert.match(optRes.goCode, /reflect\.DeepEqual\(prf\.Opt, opt\)/);
+  assert.match(optRes.goCode, /reflect\.DeepEqual\(prf\._arg0, opt\)/);
 
   const listRes = compileHooFileToGo(path.resolve("std/list.hoo"), {
     packageName: "stdlist",
@@ -157,12 +157,17 @@ test("MR !264 dual-mode Go package generates consistent conflict-free Go code", 
   const pkgDir = path.resolve("examples/go_reconcile");
   const expectedFiles = [
     "reconcile_policy_hoo.gen.go",
-    "worker_hoo.gen.go",
+    "worker_inline_hoo.gen.go",
     "hoo_inline.gen.go",
   ];
   for (const f of expectedFiles) {
     assert.equal(fs.existsSync(path.join(pkgDir, f)), true, `Missing ${f}`);
   }
+  const policyGo = fs.readFileSync(path.join(pkgDir, "reconcile_policy_hoo.gen.go"), "utf8");
+  assert.match(policyGo, /_owlNatAdd_reconcile_policy_hoo/);
+  const workerGenGo = fs.readFileSync(path.join(pkgDir, "worker_inline_hoo.gen.go"), "utf8");
+  assert.match(workerGenGo, /\t_arg0 uint64/);
+  assert.match(workerGenGo, /!\(\(minReserveMs <= remainingMs\)\)/);
 
   // Verify no duplicate top-level type or function declarations across all non-test .go files
   const nonTestGoFiles = fs

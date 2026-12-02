@@ -8,6 +8,16 @@
 
 package reconcile
 
+import "math/bits"
+
+func _owlNatAdd_reconcile_policy_hoo(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		panic("[Owl Arithmetic Overflow] uint64 addition overflow")
+	}
+	return sum
+}
+
 type ReconcileState interface {
 	isReconcileState()
 }
@@ -30,7 +40,7 @@ func StatePotential(s ReconcileState) uint64 {
 	switch sv := (s).(type) {
 	case ReconcileStateActive:
 	  r := sv.RetriesLeft
-	  return (r + uint64(1))
+	  return _owlNatAdd_reconcile_policy_hoo(r, uint64(1))
 	case ReconcileStateCompleted:
 	  return uint64(0)
 	case ReconcileStateReviewRequired:

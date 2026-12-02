@@ -7,7 +7,7 @@
 
 package reconcile
 
-func _owlNatSub_worker(a, b uint64) uint64 {
+func _owlNatSub_worker_inline(a, b uint64) uint64 {
 	if a > b {
 		return a - b
 	}
@@ -20,13 +20,13 @@ type BudgetSplit struct {
 }
 
 func _owl_allocateVerifyBudget(remainingMs uint64, minReserveMs uint64) BudgetSplit {
-	maxVerify := _owlNatSub_worker(remainingMs, minReserveMs)
+	maxVerify := _owlNatSub_worker_inline(remainingMs, minReserveMs)
 	return BudgetSplit{VerifyMs: func() uint64 {
   if (maxVerify > uint64(20000)) {
     return uint64(20000)
   }
   return maxVerify
-}(), ReserveMs: _owlNatSub_worker(remainingMs, func() uint64 {
+}(), ReserveMs: _owlNatSub_worker_inline(remainingMs, func() uint64 {
   if (maxVerify > uint64(20000)) {
     return uint64(20000)
   }
@@ -36,12 +36,12 @@ func _owl_allocateVerifyBudget(remainingMs uint64, minReserveMs uint64) BudgetSp
 
 type AllocateVerifyBudgetProof struct {
 	_owlVerifiedByKernel bool
-	RemainingMs uint64
-	MinReserveMs uint64
+	_arg0 uint64
+	_arg1 uint64
 }
 
 func AllocateVerifyBudget(remainingMs uint64, minReserveMs uint64, prf AllocateVerifyBudgetProof) BudgetSplit {
-	if !prf._owlVerifiedByKernel || prf.RemainingMs != remainingMs || prf.MinReserveMs != minReserveMs {
+	if !prf._owlVerifiedByKernel || prf._arg0 != remainingMs || prf._arg1 != minReserveMs || !((minReserveMs <= remainingMs)) {
 		panic("[Owl Runtime Guard] invalid or mismatched AllocateVerifyBudgetProof; call CheckAllocateVerifyBudget or TryAllocateVerifyBudget")
 	}
 	return _owl_allocateVerifyBudget(remainingMs, minReserveMs)
@@ -51,7 +51,7 @@ func CheckAllocateVerifyBudget(remainingMs uint64, minReserveMs uint64) (Allocat
 	if !((minReserveMs <= remainingMs)) {
 		return AllocateVerifyBudgetProof{}, false
 	}
-	return AllocateVerifyBudgetProof{_owlVerifiedByKernel: true, RemainingMs: remainingMs, MinReserveMs: minReserveMs}, true
+	return AllocateVerifyBudgetProof{_owlVerifiedByKernel: true, _arg0: remainingMs, _arg1: minReserveMs}, true
 }
 
 func TryAllocateVerifyBudget(remainingMs uint64, minReserveMs uint64) (BudgetSplit, bool) {

@@ -13,6 +13,7 @@
     "test": "node --test 'test/**/*.test.mts'",
     "hoo:dts": "node scripts/gen_hoo_dts.mts",
     "hoo:go": "node scripts/gen_hoo_go.mts",
+    "hoo:lean": "node scripts/gen_hoo_lean.mts",
     "demo:escrow": "node examples/escrow.mts",
     "demo:order": "node examples/order_state.mts",
     "demo:modular": "node --import ./src/register.mts examples/modular_escrow.mts",

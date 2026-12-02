@@ -63,7 +63,11 @@ function isGoDoc(doc: TextDocument): boolean {
 }
 
 function isGeneratedGoDoc(doc: TextDocument): boolean {
-  return doc.uri.endsWith("_hoo.gen.go") || doc.uri.endsWith("/hoo_inline.gen.go");
+  return (
+    doc.uri.endsWith("_hoo.gen.go") ||
+    doc.uri.endsWith("_inline_hoo.gen.go") ||
+    doc.uri.endsWith("/hoo_inline.gen.go")
+  );
 }
 
 function getDocTextForUri(uri: string): string | null {
