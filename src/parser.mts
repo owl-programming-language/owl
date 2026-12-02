@@ -128,6 +128,7 @@ class Parser {
     return {
       tag: "TypeDecl",
       name: nameTok.text,
+      nameSpan: nameTok.span,
       params,
       body,
       span: start.span,
@@ -160,13 +161,14 @@ class Parser {
         }
         this.expect("RParen");
       }
-      variants.push({ name: vTok.text, fields, span: vTok.span });
+      variants.push({ name: vTok.text, fields, span: vTok.span, nameSpan: vTok.span });
       this.match("Comma");
     }
     this.expect("RBrace");
     return {
       tag: "EnumDecl",
       name: nameTok.text,
+      nameSpan: nameTok.span,
       variants,
       span: start.span,
     };
@@ -182,6 +184,7 @@ class Parser {
     return {
       tag: "FnDecl",
       name: nameTok.text,
+      nameSpan: nameTok.span,
       params,
       retType,
       body,
@@ -199,6 +202,7 @@ class Parser {
     return {
       tag: "LawDecl",
       name: nameTok.text,
+      nameSpan: nameTok.span,
       params,
       goal,
       proof,
@@ -251,6 +255,7 @@ class Parser {
     return {
       tag: "Let",
       name: nameTok.text,
+      nameSpan: nameTok.span,
       ty,
       val,
       body,
@@ -682,15 +687,20 @@ class Parser {
       const firstIdent = this.expect("Ident");
       let enumQualifier: string | undefined;
       let variant = firstIdent.text;
+      let variantSpan = firstIdent.span;
       if (this.match("Dot")) {
         enumQualifier = firstIdent.text;
-        variant = this.expect("Ident").text;
+        const vTok = this.expect("Ident");
+        variant = vTok.text;
+        variantSpan = vTok.span;
       }
       const bindings: string[] = [];
+      const bindingSpans: Span[] = [];
       if (this.match("LParen")) {
         while (!this.is("RParen") && !this.is("EOF")) {
           const bTok = this.expect("Ident");
           bindings.push(bTok.text);
+          bindingSpans.push(bTok.span);
           if (!this.match("Comma")) {
             break;
           }
@@ -704,6 +714,8 @@ class Parser {
         variant,
         ...(enumQualifier !== undefined ? { enumQualifier } : {}),
         bindings,
+        bindingSpans,
+        variantSpan,
         body,
         span: caseTok.span,
       });

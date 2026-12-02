@@ -4,14 +4,23 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p editors/vscode/tsconfig.json --noEmit",
     "test": "node --test 'test/**/*.test.mts'",
     "demo:escrow": "node examples/escrow.mts",
     "demo:order": "node examples/order_state.mts",
+    "ext:build": "node scripts/build_vscode.mts",
+    "ext:package": "pnpm run ext:build && (cd editors/vscode && ../../node_modules/.bin/vsce package --no-dependencies --allow-missing-repository -o owl-lang.vsix)",
+    "ext:install": "pnpm run ext:package && \"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code\" --install-extension editors/vscode/owl-lang.vsix --force",
     "check": "pnpm run typecheck && pnpm run test"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "typescript": "^7.0.2"
+    "@types/vscode": "^1.146.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vscode-languageclient": "^12.0.0",
+    "vscode-languageserver": "^11.0.2",
+    "vscode-languageserver-textdocument": "^1.0.16"
   }
 }

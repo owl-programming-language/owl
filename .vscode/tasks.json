@@ -1,0 +1,12 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "ext:build",
+      "type": "shell",
+      "command": "pnpm run ext:build",
+      "group": "build",
+      "problemMatcher": []
+    }
+  ]
+}

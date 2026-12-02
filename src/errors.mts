@@ -32,6 +32,7 @@ export class OwlError extends Error {
   readonly span: Span | undefined;
   readonly source: string | undefined;
   readonly phase: string;
+  readonly rawMessage: string;
 
   constructor(phase: string, message: string, source?: string, span?: Span) {
     const snippet = source !== undefined ? formatSnippet(source, span) : "";
@@ -41,6 +42,7 @@ export class OwlError extends Error {
     super(fullMessage);
     this.name = "OwlError";
     this.phase = phase;
+    this.rawMessage = message;
     this.source = source;
     this.span = span;
   }

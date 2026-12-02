@@ -1,0 +1,56 @@
+{
+  "name": "owl-lang",
+  "displayName": "Owl Language (Inline λC & Laws)",
+  "description": "Syntax highlighting, live λC/linear proof diagnostics, Lean-style proof-state hovers, dot-completion, and go-to-definition for inline hoo(...) blocks in TypeScript/JavaScript.",
+  "version": "0.1.2",
+  "publisher": "owl-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact"
+  ],
+  "main": "./dist/extension.cjs",
+  "contributes": {
+    "languages": [
+      {
+        "id": "hoo",
+        "aliases": [
+          "Owl Hoo",
+          "hoo"
+        ],
+        "extensions": [
+          ".hoo"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "hoo",
+        "scopeName": "source.hoo",
+        "path": "./syntaxes/hoo.tmLanguage.json"
+      },
+      {
+        "scopeName": "inline.hoo.ts",
+        "path": "./syntaxes/hoo.injection.tmLanguage.json",
+        "injectTo": [
+          "source.ts",
+          "source.tsx"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.hoo": "hoo"
+        }
+      }
+    ],
+    "configurationDefaults": {
+      "editor.experimental.preferTreeSitter.typescript": false
+    }
+  }
+}

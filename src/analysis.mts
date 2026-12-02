@@ -1,0 +1,221 @@
+import {
+  checkProgram,
+  type AnalysisCollector,
+  type AnalysisDiagnostic,
+  type HoverRecord,
+  type ScopeSymbolInfo,
+} from "./check.mts";
+import { OwlError, type Span } from "./errors.mts";
+import { evalCore, prettyValue, type GlobalEnv } from "./nbe.mts";
+import { parseProgram } from "./parser.mts";
+
+export interface OwlAnalysisResult {
+  readonly diagnostics: ReadonlyArray<AnalysisDiagnostic>;
+  readonly hovers: ReadonlyArray<HoverRecord>;
+  readonly globals: GlobalEnv;
+}
+
+export interface OwlCompletionItem {
+  readonly label: string;
+  readonly kind: "field" | "enumVariant" | "var" | "fn" | "type" | "enum" | "keyword" | "tactic";
+  readonly detail: string;
+  readonly insertText?: string;
+  readonly isSnippet?: boolean;
+}
+
+const COMPLETION_TOKEN = "__owl_complete__";
+
+function createCollector(): AnalysisCollector {
+  return {
+    diagnostics: [],
+    hovers: [],
+    defSpans: new Map(),
+    recordFieldSpans: new Map(),
+    enumVariantSpans: new Map(),
+    completionToken: COMPLETION_TOKEN,
+    completionHit: null,
+    scopeAtCompletion: [],
+  };
+}
+
+export function analyzeHoo(code: string): OwlAnalysisResult {
+  const collector = createCollector();
+  try {
+    const decls = parseProgram(code);
+    const checked = checkProgram(decls, code, collector);
+    return {
+      diagnostics: collector.diagnostics,
+      hovers: collector.hovers,
+      globals: checked.globals,
+    };
+  } catch (err) {
+    if (err instanceof OwlError) {
+      return {
+        diagnostics: [
+          ...collector.diagnostics,
+          { phase: err.phase, message: err.rawMessage, span: err.span },
+        ],
+        hovers: collector.hovers,
+        globals: new Map(),
+      };
+    }
+    throw err;
+  }
+}
+
+export function findHoverAtOffset(
+  hovers: ReadonlyArray<HoverRecord>,
+  innerOffset: number,
+): HoverRecord | null {
+  let best: HoverRecord | null = null;
+  let bestLen = Infinity;
+  for (const h of hovers) {
+    const start = h.span.offset;
+    const end = start + Math.max(1, h.span.length);
+    if (innerOffset >= start && innerOffset <= end) {
+      const len = end - start;
+      if (len <= bestLen) {
+        best = h;
+        bestLen = len;
+      }
+    }
+  }
+  return best;
+}
+
+const BUILTIN_COMPLETIONS: ReadonlyArray<OwlCompletionItem> = [
+  { label: "Nat", kind: "type", detail: "Natural numbers (bigint >= 0n)" },
+  { label: "Int", kind: "type", detail: "Signed integers (bigint)" },
+  { label: "Bool", kind: "type", detail: "Boolean (true | false)" },
+  { label: "String", kind: "type", detail: "UTF-8 String" },
+  { label: "Unit", kind: "type", detail: "Unit type" },
+  { label: "Type", kind: "type", detail: "Type universe (Sort 1)" },
+  { label: "Prop", kind: "type", detail: "Proposition universe (Sort 0)" },
+  { label: "refl", kind: "tactic", detail: "Reflexivity equality proof" },
+  { label: "by linear", kind: "tactic", detail: "Linear arithmetic & Nat inequality prover" },
+  { label: "absurd", kind: "tactic", detail: "Discharge unreachable branch from contradiction", insertText: "absurd($1)", isSnippet: true },
+  { label: "sym", kind: "tactic", detail: "Symmetry of equality", insertText: "sym($1)", isSnippet: true },
+  { label: "trans", kind: "tactic", detail: "Transitivity of equality", insertText: "trans($1, $2)", isSnippet: true },
+  { label: "rewrite", kind: "tactic", detail: "Rewrite goal using equality proof", insertText: "rewrite $1 in $2", isSnippet: true },
+  { label: "type", kind: "keyword", detail: "Define a type alias or record type" },
+  { label: "enum", kind: "keyword", detail: "Define an algebraic enum type" },
+  { label: "fn", kind: "keyword", detail: "Define a verified pure function" },
+  { label: "law", kind: "keyword", detail: "Declare a mathematical law / invariant" },
+  { label: "match", kind: "keyword", detail: "Exhaustive dependent pattern match" },
+  { label: "let", kind: "keyword", detail: "Local binding" },
+];
+
+export function completeHoo(code: string, innerOffset: number): OwlCompletionItem[] {
+  const before = code.slice(0, innerOffset);
+
+  // 1. Dot completion: `target.` or `target.par`
+  const dotMatch = /\.([a-zA-Z_][a-zA-Z0-9_]*)?$/.exec(before);
+  if (dotMatch) {
+    const dotIndex = before.length - dotMatch[0].length;
+    const prefix = dotMatch[1] ?? "";
+    const candidates = [
+      code.slice(0, dotIndex) + `.${COMPLETION_TOKEN}` + code.slice(innerOffset),
+      code.slice(0, dotIndex) + `.${COMPLETION_TOKEN};` + code.slice(innerOffset),
+    ];
+
+    for (const probed of candidates) {
+      const collector = createCollector();
+      try {
+        const decls = parseProgram(probed);
+        const checked = checkProgram(decls, probed, collector);
+        if (collector.completionHit) {
+          const { targetType, depth, names } = collector.completionHit;
+          if (targetType.tag === "VRecordType") {
+            return targetType.fields
+              .filter((f) => f.name.startsWith(prefix))
+              .map((f) => ({
+                label: f.name,
+                kind: "field" as const,
+                detail: prettyValue(depth, f.ty, names),
+              }));
+          }
+          if (targetType.tag === "VEnumType") {
+            const enumDef = checked.globals.get(targetType.enumName);
+            if (enumDef?.tag === "Enum") {
+              return enumDef.variants
+                .filter((v) => v.name.startsWith(prefix))
+                .map((v) => {
+                  const fieldsStr = v.fields
+                    .map((f) => `${f.name}: ${prettyValue(0, evalCore([], checked.globals, f.ty), [])}`)
+                    .join(", ");
+                  const detail =
+                    v.fields.length === 0
+                      ? targetType.enumName
+                      : `(${fieldsStr}) -> ${targetType.enumName}`;
+                  if (v.fields.length === 0) {
+                    return { label: v.name, kind: "enumVariant" as const, detail };
+                  }
+                  const snippetArgs = v.fields.map((f, idx) => `\${${idx + 1}:${f.name}}`).join(", ");
+                  return {
+                    label: v.name,
+                    kind: "enumVariant" as const,
+                    detail,
+                    insertText: `${v.name}(${snippetArgs})`,
+                    isSnippet: true,
+                  };
+                });
+            }
+          }
+        }
+      } catch {
+        // Try next probe candidate
+      }
+    }
+    return [];
+  }
+
+  // 2. Scope / identifier completion
+  const identMatch = /([a-zA-Z_][a-zA-Z0-9_]*)$/.exec(before);
+  const prefix = identMatch ? identMatch[1]! : "";
+  const replaceStart = innerOffset - prefix.length;
+
+  let scopeSymbols: ScopeSymbolInfo[] = [];
+  const probed = code.slice(0, replaceStart) + COMPLETION_TOKEN + code.slice(innerOffset);
+  const collector = createCollector();
+  try {
+    const decls = parseProgram(probed);
+    checkProgram(decls, probed, collector);
+    scopeSymbols = collector.scopeAtCompletion;
+  } catch {
+    // Fallback: analyze original code for globals
+    const res = analyzeHoo(code);
+    for (const [name, g] of res.globals) {
+      if (g.tag === "Fn") {
+        scopeSymbols.push({ name, detail: "fn", kind: "fn" });
+      } else if (g.tag === "TypeAlias") {
+        scopeSymbols.push({ name, detail: "type", kind: "type" });
+      } else if (g.tag === "Enum") {
+        scopeSymbols.push({ name, detail: "enum", kind: "enum" });
+      }
+    }
+  }
+
+  const items: OwlCompletionItem[] = [];
+  const seen = new Set<string>();
+  for (const sym of scopeSymbols) {
+    if (sym.name.startsWith(prefix) && !seen.has(sym.name)) {
+      seen.add(sym.name);
+      items.push({
+        label: sym.name,
+        kind: sym.kind,
+        detail: sym.detail,
+      });
+    }
+  }
+  for (const b of BUILTIN_COMPLETIONS) {
+    if (b.label.startsWith(prefix) && !seen.has(b.label)) {
+      seen.add(b.label);
+      items.push(b);
+    }
+  }
+  return items;
+}
+
+export function spanToRangeOffsets(span: Span): { readonly start: number; readonly end: number } {
+  return { start: span.offset, end: span.offset + Math.max(1, span.length) };
+}

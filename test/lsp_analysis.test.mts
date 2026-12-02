@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { analyzeHoo, completeHoo, findHoverAtOffset } from "../src/analysis.mts";
+import { extractHooRegions } from "../src/lsp/regions.mts";
+
+test("extractHooRegions extracts hoo(`...`) and tagged hoo`...` while ignoring comments and strings", () => {
+  const sampleTs = `
+    // hoo(\`ignored in line comment\`)
+    /* hoo(\`ignored in block comment\`) */
+    const s = "hoo(\`ignored in string\`)";
+    const other = \`plain template \${1 + 2}\`;
+    const A = hoo(\`type Wallet = { buyer: Nat }\`);
+    const B = hoo\`fn id(x: Nat) -> Nat { x }\`;
+  `;
+  const regions = extractHooRegions(sampleTs);
+  assert.equal(regions.length, 2);
+  assert.equal(regions[0]?.code, "type Wallet = { buyer: Nat }");
+  assert.equal(regions[1]?.code, "fn id(x: Nat) -> Nat { x }");
+});
+
+test("analyzeHoo recovers per declaration and reports clean diagnostics with counterexamples", () => {
+  const code = `
+    type Wallet = { buyer: Nat, seller: Nat, escrow: Nat }
+    fn total(w: Wallet) -> Nat { w.buyer + w.seller + w.escrow }
+    fn broken(w: Wallet, amt: Nat) -> Wallet {
+      { buyer: w.buyer, seller: w.seller, escrow: w.escrow - amt }
+    }
+    law broken_law(w: Wallet, amt: Nat) : total(broken(w, amt)) == total(w) {
+      by linear
+    }
+  `;
+  const res = analyzeHoo(code);
+  assert.equal(res.diagnostics.length, 1);
+  assert.equal(res.diagnostics[0]?.phase, "Proof");
+  assert.ok(res.diagnostics[0]?.message.includes("Counterexample:"));
+  // Earlier valid declarations still have hovers!
+  const totalOffset = code.indexOf("fn total") + 4;
+  const totalHover = findHoverAtOffset(res.hovers, totalOffset);
+  assert.ok(totalHover !== null);
+  assert.ok(totalHover.markdown.includes("fn total:"));
+});
+
+test("Lean-4-style proof-state hover, branch refinement, and go-to-definition", () => {
+  const code = `
+    enum OrderStatus {
+      Created,
+      Paid(amount: Nat),
+    }
+
+    fn canShip(s: OrderStatus) -> Bool {
+      match s {
+        case Created => false,
+        case Paid(amt) => true,
+      }
+    }
+
+    fn isPaid(s: OrderStatus) -> Bool {
+      match s {
+        case Created => false,
+        case Paid(amt) => true,
+      }
+    }
+
+    law ship_requires_paid(s: OrderStatus, prf: canShip(s)) : isPaid(s) {
+      match s {
+        case Created => absurd(prf),
+        case Paid(amt) => refl,
+      }
+    }
+  `;
+  const res = analyzeHoo(code);
+  assert.equal(res.diagnostics.length, 0);
+
+  // Hovering `prf` inside `case Created => absurd(prf)` shows branch-refined `false === true`!
+  const prfUseOffset = code.indexOf("absurd(prf)") + 7;
+  const prfHover = findHoverAtOffset(res.hovers, prfUseOffset);
+  assert.ok(prfHover !== null);
+  assert.ok(prfHover.markdown.includes("false === true"));
+  assert.ok(prfHover.defSpan !== undefined);
+
+  // Hovering `absurd` shows Lean-style Proof State (Hypotheses + Goal)
+  const absurdOffset = code.indexOf("absurd(prf)") + 1;
+  const absurdHover = findHoverAtOffset(res.hovers, absurdOffset);
+  assert.ok(absurdHover !== null);
+  assert.ok(absurdHover.markdown.includes("Proof State"));
+  assert.ok(absurdHover.markdown.includes("Hypotheses"));
+  assert.ok(absurdHover.markdown.includes("Goal"));
+
+  // Hovering `ship_requires_paid` shows verified badge
+  const lawOffset = code.indexOf("ship_requires_paid") + 2;
+  const lawHover = findHoverAtOffset(res.hovers, lawOffset);
+  assert.ok(lawHover !== null);
+  assert.ok(lawHover.markdown.includes("Verified Law"));
+});
+
+test("completeHoo provides dot-completions on incomplete record and enum expressions", () => {
+  const recordCode = `
+    type Wallet = { buyer: Nat, seller: Nat, platform: Nat, escrow: Nat }
+    fn getEscrow(w: Wallet) -> Nat {
+      w.
+    }
+  `;
+  const dotPos = recordCode.indexOf("w.") + 2;
+  const recordItems = completeHoo(recordCode, dotPos);
+  assert.deepEqual(
+    recordItems.map((i) => i.label),
+    ["buyer", "seller", "platform", "escrow"],
+  );
+
+  const enumCode = `
+    enum OrderStatus {
+      Created,
+      Paid(amount: Nat),
+      Cancelled,
+    }
+    fn make() -> OrderStatus {
+      OrderStatus.
+    }
+  `;
+  const enumDotPos = enumCode.indexOf("OrderStatus.") + "OrderStatus.".length;
+  const enumItems = completeHoo(enumCode, enumDotPos);
+  assert.deepEqual(
+    enumItems.map((i) => i.label),
+    ["Created", "Paid", "Cancelled"],
+  );
+  const paidItem = enumItems.find((i) => i.label === "Paid");
+  assert.equal(paidItem?.insertText, "Paid(${1:amount})");
+});

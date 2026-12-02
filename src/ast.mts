@@ -44,14 +44,17 @@ export interface SurfaceMatchCase {
   readonly variant: string;
   readonly enumQualifier?: string;
   readonly bindings: ReadonlyArray<string>;
+  readonly bindingSpans?: ReadonlyArray<Span>;
   readonly body: SurfaceExpr;
   readonly span?: Span;
+  readonly variantSpan?: Span;
 }
 
 export interface SurfaceEnumVariant {
   readonly name: string;
   readonly fields: ReadonlyArray<SurfaceParam>;
   readonly span?: Span;
+  readonly nameSpan?: Span;
 }
 
 export type SurfaceExpr =
@@ -90,6 +93,7 @@ export type SurfaceExpr =
   | {
       readonly tag: "Let";
       readonly name: string;
+      readonly nameSpan?: Span;
       readonly ty: SurfaceExpr | null;
       readonly val: SurfaceExpr;
       readonly body: SurfaceExpr;
@@ -166,6 +170,7 @@ export type SurfaceDecl =
   | {
       readonly tag: "TypeDecl";
       readonly name: string;
+      readonly nameSpan?: Span;
       readonly params: ReadonlyArray<SurfaceParam>;
       readonly body: SurfaceExpr;
       readonly span?: Span;
@@ -173,12 +178,14 @@ export type SurfaceDecl =
   | {
       readonly tag: "EnumDecl";
       readonly name: string;
+      readonly nameSpan?: Span;
       readonly variants: ReadonlyArray<SurfaceEnumVariant>;
       readonly span?: Span;
     }
   | {
       readonly tag: "FnDecl";
       readonly name: string;
+      readonly nameSpan?: Span;
       readonly params: ReadonlyArray<SurfaceParam>;
       readonly retType: SurfaceExpr;
       readonly body: SurfaceExpr;
@@ -187,6 +194,7 @@ export type SurfaceDecl =
   | {
       readonly tag: "LawDecl";
       readonly name: string;
+      readonly nameSpan?: Span;
       readonly params: ReadonlyArray<SurfaceParam>;
       readonly goal: SurfaceExpr;
       readonly proof: SurfaceExpr;
