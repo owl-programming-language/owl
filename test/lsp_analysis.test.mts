@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { analyzeHoo, completeHoo, findHoverAtOffset } from "../src/analysis.mts";
+import {
+  analyzeHoo,
+  completeHoo,
+  findHighlightsAtOffset,
+  findHoverAtOffset,
+} from "../src/analysis.mts";
 import { extractHooRegions } from "../src/lsp/regions.mts";
 
 test("extractHooRegions extracts hoo(`...`) and tagged hoo`...` while ignoring comments and strings", () => {
@@ -125,4 +130,44 @@ test("completeHoo provides dot-completions on incomplete record and enum express
   );
   const paidItem = enumItems.find((i) => i.label === "Paid");
   assert.equal(paidItem?.insertText, "Paid(${1:amount})");
+});
+
+test("findHighlightsAtOffset isolates Owl symbols, distinguishes write/read, and blocks fallback on whitespace", () => {
+  const code = `
+    type Wallet = { buyer: Nat, escrow: Nat }
+    fn settle(w: Wallet, amt: Nat, prf: amt <= w.escrow) -> Wallet {
+      { buyer: w.buyer + amt, escrow: w.escrow - amt }
+    }
+    fn refund(w: Wallet, amt: Nat, prf: amt <= w.escrow) -> Wallet {
+      { ...w, buyer: w.buyer + amt, escrow: w.escrow - amt }
+    }
+  `;
+  const res = analyzeHoo(code);
+  assert.equal(res.diagnostics.length, 0);
+
+  // 1. Clicking field `escrow` in `w.escrow` highlights Wallet's `escrow` (write) + all `escrow` field uses (read)
+  const escrowUse = code.indexOf("w.escrow") + 2;
+  const escrowHighlights = findHighlightsAtOffset(res.hovers, escrowUse);
+  assert.ok(escrowHighlights.length >= 5);
+  assert.equal(
+    escrowHighlights.every((h) => code.slice(h.span.offset, h.span.offset + h.span.length) === "escrow"),
+    true,
+  );
+  assert.equal(escrowHighlights.filter((h) => h.kind === "write").length, 1);
+  assert.equal(escrowHighlights[0]?.span.offset, code.indexOf("escrow: Nat"));
+
+  // 2. Clicking parameter `w` in `fn settle` highlights only `settle`'s `w`, NOT `refund`'s `w`
+  const settleWUse = code.indexOf("w.buyer", code.indexOf("fn settle"));
+  const settleEnd = code.indexOf("fn refund");
+  const wHighlights = findHighlightsAtOffset(res.hovers, settleWUse);
+  assert.equal(wHighlights.length, 4); // `w` param + `w.escrow` in prf + `w.buyer` + `w.escrow`
+  assert.equal(
+    wHighlights.every((h) => h.span.offset < settleEnd && code.slice(h.span.offset, h.span.offset + h.span.length) === "w"),
+    true,
+  );
+  assert.equal(wHighlights.filter((h) => h.kind === "write").length, 1);
+
+  // 3. Clicking whitespace/blank area inside hoo returns `[]` (stopping tsgo template-literal fallback)
+  const blankOffset = code.indexOf("    fn settle");
+  assert.deepEqual(findHighlightsAtOffset(res.hovers, blankOffset), []);
 });

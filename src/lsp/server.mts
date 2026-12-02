@@ -2,6 +2,7 @@ import {
   CompletionItemKind,
   createConnection,
   DiagnosticSeverity,
+  DocumentHighlightKind,
   InsertTextFormat,
   Location,
   MarkupKind,
@@ -10,6 +11,7 @@ import {
   TextDocumentSyncKind,
   type CompletionItem,
   type Diagnostic,
+  type DocumentHighlight,
   type InitializeParams,
   type InitializeResult,
 } from "vscode-languageserver/node";
@@ -17,6 +19,7 @@ import { TextDocument } from "vscode-languageserver-textdocument";
 import {
   analyzeHoo,
   completeHoo,
+  findHighlightsAtOffset,
   findHoverAtOffset,
   spanToRangeOffsets,
   type OwlAnalysisResult,
@@ -118,6 +121,7 @@ connection.onInitialize((_params: InitializeParams): InitializeResult => ({
     textDocumentSync: TextDocumentSyncKind.Incremental,
     hoverProvider: true,
     definitionProvider: true,
+    documentHighlightProvider: true,
     completionProvider: {
       triggerCharacters: ["."],
     },
@@ -180,6 +184,32 @@ connection.onDefinition((params) => {
   return Location.create(doc.uri, {
     start: doc.positionAt(found.region.startOffset + rel.start),
     end: doc.positionAt(found.region.startOffset + rel.end),
+  });
+});
+
+connection.onDocumentHighlight((params): DocumentHighlight[] | null => {
+  const doc = documents.get(params.textDocument.uri);
+  if (!doc) return null;
+
+  const docOffset = doc.offsetAt(params.position);
+  const cached = getOrAnalyzeDocument(doc);
+  const found = findRegionAtOffset(cached.regions, docOffset);
+  if (!found) {
+    // Fall through to tsgo outside hoo(...) blocks
+    return null;
+  }
+
+  const innerOffset = docOffset - found.region.startOffset;
+  const highlights = findHighlightsAtOffset(found.analysis.hovers, innerOffset);
+  return highlights.map((item) => {
+    const rel = spanToRangeOffsets(item.span);
+    return {
+      range: {
+        start: doc.positionAt(found.region.startOffset + rel.start),
+        end: doc.positionAt(found.region.startOffset + rel.end),
+      },
+      kind: item.kind === "write" ? DocumentHighlightKind.Write : DocumentHighlightKind.Read,
+    };
   });
 });
 

@@ -43,6 +43,7 @@ export interface SurfaceRecordFieldVal {
 export interface SurfaceMatchCase {
   readonly variant: string;
   readonly enumQualifier?: string;
+  readonly qualifierSpan?: Span;
   readonly bindings: ReadonlyArray<string>;
   readonly bindingSpans?: ReadonlyArray<Span>;
   readonly body: SurfaceExpr;
@@ -73,6 +74,7 @@ export type SurfaceExpr =
   | {
       readonly tag: "Pi";
       readonly param: string;
+      readonly paramSpan?: Span;
       readonly domain: SurfaceExpr;
       readonly codomain: SurfaceExpr;
       readonly span?: Span;
@@ -80,6 +82,7 @@ export type SurfaceExpr =
   | {
       readonly tag: "Lam";
       readonly param: string;
+      readonly paramSpan?: Span;
       readonly paramType: SurfaceExpr | null;
       readonly body: SurfaceExpr;
       readonly span?: Span;

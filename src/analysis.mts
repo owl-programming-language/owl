@@ -63,6 +63,11 @@ export function analyzeHoo(code: string): OwlAnalysisResult {
   }
 }
 
+export interface OwlDocumentHighlight {
+  readonly span: Span;
+  readonly kind: "write" | "read";
+}
+
 export function findHoverAtOffset(
   hovers: ReadonlyArray<HoverRecord>,
   innerOffset: number,
@@ -81,6 +86,36 @@ export function findHoverAtOffset(
     }
   }
   return best;
+}
+
+export function findHighlightsAtOffset(
+  hovers: ReadonlyArray<HoverRecord>,
+  innerOffset: number,
+): OwlDocumentHighlight[] {
+  const target = findHoverAtOffset(hovers, innerOffset);
+  if (!target?.defSpan) {
+    return [];
+  }
+  const targetUri = target.defUri ?? "";
+  const bySpanKey = new Map<string, OwlDocumentHighlight>();
+  for (const h of hovers) {
+    if (!h.defSpan) continue;
+    if ((h.defUri ?? "") !== targetUri) continue;
+    if (h.defSpan.offset !== target.defSpan.offset || h.defSpan.length !== target.defSpan.length) {
+      continue;
+    }
+    const isWrite =
+      !h.defUri && h.span.offset === h.defSpan.offset && h.span.length === h.defSpan.length;
+    const key = `${h.span.offset}:${h.span.length}`;
+    const existing = bySpanKey.get(key);
+    if (!existing || (isWrite && existing.kind !== "write")) {
+      bySpanKey.set(key, {
+        span: h.span,
+        kind: isWrite ? "write" : "read",
+      });
+    }
+  }
+  return [...bySpanKey.values()].sort((a, b) => a.span.offset - b.span.offset);
 }
 
 const BUILTIN_COMPLETIONS: ReadonlyArray<OwlCompletionItem> = [

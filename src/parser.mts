@@ -278,7 +278,14 @@ class Parser {
       }
       if (this.match("FatArrow") || this.match("Arrow")) {
         const body = this.parseArrowOrLam();
-        return { tag: "Lam", param: nameTok.text, paramType, body, span: start.span };
+        return {
+          tag: "Lam",
+          param: nameTok.text,
+          paramSpan: nameTok.span,
+          paramType,
+          body,
+          span: start.span,
+        };
       }
       throw new OwlError("Parser", "Expected '->' or '=>' in lambda", this.source, this.peek().span);
     }
@@ -313,6 +320,7 @@ class Parser {
             (acc, p) => ({
               tag: "Pi",
               param: p.name,
+              ...(p.span !== undefined ? { paramSpan: p.span } : {}),
               domain: p.ty,
               codomain: acc,
               span: p.span,
@@ -335,6 +343,7 @@ class Parser {
             (acc, p) => ({
               tag: "Lam",
               param: p.name,
+              ...(p.span !== undefined ? { paramSpan: p.span } : {}),
               paramType: p.ty,
               body: acc,
               span: p.span,
@@ -374,6 +383,7 @@ class Parser {
           (acc, n) => ({
             tag: "Lam",
             param: n.text,
+            paramSpan: n.span,
             paramType: null,
             body: acc,
             span: n.span,
@@ -391,7 +401,14 @@ class Parser {
       const nameTok = this.advance();
       this.advance();
       const body = this.parseArrowOrLam();
-      return { tag: "Lam", param: nameTok.text, paramType: null, body, span: nameTok.span };
+      return {
+        tag: "Lam",
+        param: nameTok.text,
+        paramSpan: nameTok.span,
+        paramType: null,
+        body,
+        span: nameTok.span,
+      };
     }
 
     const left = this.parseOr();
@@ -686,10 +703,12 @@ class Parser {
       const caseTok = this.expect("Keyword", "case");
       const firstIdent = this.expect("Ident");
       let enumQualifier: string | undefined;
+      let qualifierSpan: Span | undefined;
       let variant = firstIdent.text;
       let variantSpan = firstIdent.span;
       if (this.match("Dot")) {
         enumQualifier = firstIdent.text;
+        qualifierSpan = firstIdent.span;
         const vTok = this.expect("Ident");
         variant = vTok.text;
         variantSpan = vTok.span;
@@ -713,6 +732,7 @@ class Parser {
       cases.push({
         variant,
         ...(enumQualifier !== undefined ? { enumQualifier } : {}),
+        ...(qualifierSpan !== undefined ? { qualifierSpan } : {}),
         bindings,
         bindingSpans,
         variantSpan,

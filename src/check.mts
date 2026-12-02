@@ -35,6 +35,7 @@ export interface HoverRecord {
   readonly span: Span;
   readonly markdown: string;
   readonly defSpan?: Span;
+  readonly defUri?: string;
 }
 
 export interface CompletionTargetInfo {
@@ -129,6 +130,7 @@ function recordHover(
   span: Span | undefined,
   markdown: string,
   defSpan?: Span,
+  defUri?: string,
 ): void {
   if (!ctx.collector || !span) {
     return;
@@ -137,6 +139,7 @@ function recordHover(
     span,
     markdown,
     ...(defSpan !== undefined ? { defSpan } : {}),
+    ...(defUri !== undefined ? { defUri } : {}),
   });
 }
 
@@ -449,7 +452,16 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
       );
     }
     const domIsProp = isPropType(ctx, expected.domain);
-    const nextCtx = pushLocal(ctx, expr.param, expected.domain, domIsProp, expr.span);
+    const paramDefSpan = expr.paramSpan ?? expr.span;
+    if (expr.paramSpan && expr.param !== "_") {
+      recordHover(
+        ctx,
+        expr.paramSpan,
+        `\`\`\`owl\n(param) ${expr.param}: ${formatTypeCode(ctx, expected.domain)}\n\`\`\``,
+        paramDefSpan,
+      );
+    }
+    const nextCtx = pushLocal(ctx, expr.param, expected.domain, domIsProp, paramDefSpan);
     const fresh = nextCtx.env[nextCtx.env.length - 1]!;
     const cod = applyClosure(expected.codomain, fresh);
     const bodyCore = check(nextCtx, expr.body, cod);
@@ -800,6 +812,14 @@ function checkMatch(
     }
 
     const variantDefSpan = ctx.collector?.enumVariantSpans.get(enumName)?.get(vDef.name);
+    if (c.qualifierSpan) {
+      recordHover(
+        ctx,
+        c.qualifierSpan,
+        `\`\`\`owl\nenum ${enumName} { ${enumDef.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+        ctx.collector?.defSpans.get(enumName),
+      );
+    }
     if (c.variantSpan) {
       const fieldsSig = vDef.fields.map((f) => `${f.name}: ${prettyValue(0, evalCore([], ctx.globals, f.ty), [])}`).join(", ");
       const sig = vDef.fields.length === 0 ? `${enumName}.${vDef.name}` : `${enumName}.${vDef.name}(${fieldsSig})`;
@@ -1020,7 +1040,16 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
     case "Pi": {
       const dom = checkIsType(ctx, expr.domain);
       const domIsProp = dom.sortLevel === 0;
-      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, expr.span);
+      const paramDefSpan = expr.paramSpan ?? expr.span;
+      if (expr.paramSpan && expr.param !== "_") {
+        recordHover(
+          ctx,
+          expr.paramSpan,
+          `\`\`\`owl\n(param) ${expr.param}: ${formatTypeCode(ctx, dom.value)}\n\`\`\``,
+          paramDefSpan,
+        );
+      }
+      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, paramDefSpan);
       const cod = checkIsType(nextCtx, expr.codomain);
       const piLevel = cod.sortLevel === 0 ? 0 : Math.max(dom.sortLevel, cod.sortLevel);
       return {
@@ -1040,7 +1069,16 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       }
       const dom = checkIsType(ctx, expr.paramType);
       const domIsProp = dom.sortLevel === 0;
-      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, expr.span);
+      const paramDefSpan = expr.paramSpan ?? expr.span;
+      if (expr.paramSpan && expr.param !== "_") {
+        recordHover(
+          ctx,
+          expr.paramSpan,
+          `\`\`\`owl\n(param) ${expr.param}: ${formatTypeCode(ctx, dom.value)}\n\`\`\``,
+          paramDefSpan,
+        );
+      }
+      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, paramDefSpan);
       const body = infer(nextCtx, expr.body);
       const codCore = quote(nextCtx.env.length, body.ty);
       return {
@@ -1138,10 +1176,21 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
     }
 
     case "RecordType": {
-      const fields = expr.fields.map((f) => ({
-        name: f.name,
-        ty: checkIsType(ctx, f.ty).term,
-      }));
+      const fields = expr.fields.map((f) => {
+        const tyRes = checkIsType(ctx, f.ty);
+        if (f.span) {
+          recordHover(
+            ctx,
+            f.span,
+            `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, tyRes.value, localNames(ctx))}\n\`\`\``,
+            f.span,
+          );
+        }
+        return {
+          name: f.name,
+          ty: tyRes.term,
+        };
+      });
       return {
         term: { tag: "RecordType", fields },
         ty: { tag: "VSort", level: 1 },
