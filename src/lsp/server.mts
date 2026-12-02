@@ -513,6 +513,14 @@ connection.onCompletion((params): CompletionItem[] => {
     label: item.label,
     kind: mapCompletionKind(item.kind),
     detail: item.detail,
+    ...(item.kind !== "keyword"
+      ? {
+          documentation: {
+            kind: MarkupKind.Markdown,
+            value: `\`\`\`hoo\n${item.label}: ${item.detail}\n\`\`\``,
+          },
+        }
+      : {}),
     ...(item.insertText !== undefined ? { insertText: item.insertText } : {}),
     ...(item.isSnippet ? { insertTextFormat: InsertTextFormat.Snippet } : {}),
   }));

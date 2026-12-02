@@ -42,7 +42,7 @@ test("analyzeHoo recovers per declaration and reports clean diagnostics with cou
   const totalOffset = code.indexOf("fn total") + 4;
   const totalHover = findHoverAtOffset(res.hovers, totalOffset);
   assert.ok(totalHover !== null);
-  assert.ok(totalHover.markdown.includes("fn total:"));
+  assert.ok(totalHover.markdown.includes("fn total(w: Wallet) -> Nat"));
 });
 
 test("Lean-4-style proof-state hover, branch refinement, and go-to-definition", () => {
@@ -170,4 +170,58 @@ test("findHighlightsAtOffset isolates Owl symbols, distinguishes write/read, and
   // 3. Clicking whitespace/blank area inside hoo returns `[]` (stopping tsgo template-literal fallback)
   const blankOffset = code.indexOf("    fn settle");
   assert.deepEqual(findHighlightsAtOffset(res.hovers, blankOffset), []);
+});
+
+test("Hovers emit syntax-highlighted hoo blocks with TypeScript-style formatting and clean refinement types", () => {
+  const code = `
+    type NonEmptyConfig = {
+      name: String,
+      replicas: { n: Nat | n >= 1n },
+    }
+
+    inductive PList@{u}(T: Type(u)) : Type(u) {
+      Nil,
+      Cons(head: T, tail: PList(T)),
+    }
+
+    fn replicaCount(cfg: NonEmptyConfig) -> Nat {
+      let count = cfg.replicas.value;
+      count
+    }
+
+    fn plen@{u}{T: Type(u)}(xs: PList(T)) -> Nat {
+      match xs {
+        case Nil => 0n
+        case Cons(_h, t) => 1n + plen(t)
+      }
+    }
+  `;
+
+  const res = analyzeHoo(code);
+  assert.equal(res.diagnostics.length, 0);
+
+  // 1. Record & refinement type hover uses ```hoo fence, multi-line fields, and `{ n: Nat | n >= 1n }`
+  const cfgUseOffset = code.indexOf("cfg: NonEmptyConfig") + 6;
+  const cfgTypeHover = findHoverAtOffset(res.hovers, cfgUseOffset);
+  assert.ok(cfgTypeHover !== null);
+  assert.ok(cfgTypeHover.markdown.startsWith("```hoo\n"));
+  assert.ok(cfgTypeHover.markdown.includes("type NonEmptyConfig = {\n  name: String,\n  replicas: { n: Nat | n >= 1n },\n}"));
+  assert.ok(!cfgTypeHover.markdown.includes("=== true"));
+
+  // 2. Function hover renders clean signature (not nested Pi arrows) with universe & implicit binders
+  const plenDeclOffset = code.indexOf("fn plen") + 4;
+  const plenHover = findHoverAtOffset(res.hovers, plenDeclOffset);
+  assert.ok(plenHover !== null);
+  assert.ok(plenHover.markdown.includes("fn plen@{u}{T: Type(u)}(xs: PList@{u}(T)) -> Nat"));
+
+  // 3. Local usages show `(parameter)` and `(let)` tags like TypeScript
+  const cfgBodyOffset = code.indexOf("cfg.replicas") + 1;
+  const cfgParamHover = findHoverAtOffset(res.hovers, cfgBodyOffset);
+  assert.ok(cfgParamHover !== null);
+  assert.ok(cfgParamHover.markdown.includes("(parameter) cfg:"));
+
+  const countBodyOffset = code.lastIndexOf("count");
+  const countLetHover = findHoverAtOffset(res.hovers, countBodyOffset);
+  assert.ok(countLetHover !== null);
+  assert.ok(countLetHover.markdown.includes("(let) count: Nat"));
 });

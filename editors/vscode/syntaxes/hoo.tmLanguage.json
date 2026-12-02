@@ -5,9 +5,12 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#strings" },
+    { "include": "#hover-tags" },
+    { "include": "#universe-annotations" },
     { "include": "#declarations" },
     { "include": "#keywords" },
     { "include": "#proofs" },
+    { "include": "#qualified-constructors" },
     { "include": "#types" },
     { "include": "#constants" },
     { "include": "#numbers" },
@@ -49,6 +52,39 @@
         }
       ]
     },
+    "hover-tags": {
+      "patterns": [
+        {
+          "match": "^\\s*(\\()(parameter|param|field|property|let|local|pattern|variant|index|match|module)(\\))",
+          "captures": {
+            "1": { "name": "punctuation.definition.tag.begin.hoo" },
+            "2": { "name": "variable.other.hoo" },
+            "3": { "name": "punctuation.definition.tag.end.hoo" }
+          }
+        }
+      ]
+    },
+    "universe-annotations": {
+      "patterns": [
+        {
+          "begin": "(@)(\\{)",
+          "end": "(\\})",
+          "beginCaptures": {
+            "1": { "name": "keyword.operator.universe.hoo" },
+            "2": { "name": "punctuation.section.braces.begin.hoo" }
+          },
+          "endCaptures": {
+            "1": { "name": "punctuation.section.braces.end.hoo" }
+          },
+          "patterns": [
+            { "name": "support.function.universe.hoo", "match": "\\b(max|imax)\\b" },
+            { "name": "constant.numeric.hoo", "match": "\\b[0-9]+\\b" },
+            { "name": "keyword.operator.arithmetic.hoo", "match": "\\+" },
+            { "name": "entity.name.type.type-parameter.hoo", "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b" }
+          ]
+        }
+      ]
+    },
     "declarations": {
       "patterns": [
         {
@@ -63,6 +99,13 @@
           "captures": {
             "1": { "name": "storage.type.hoo" },
             "2": { "name": "entity.name.type.hoo" }
+          }
+        },
+        {
+          "match": "\\b(module)\\s+([^\\s]+)",
+          "captures": {
+            "1": { "name": "storage.type.namespace.hoo" },
+            "2": { "name": "entity.name.namespace.hoo" }
           }
         }
       ]
@@ -84,6 +127,18 @@
         {
           "name": "constant.other.proof.hoo",
           "match": "\\b(refl|linear|absurd|sym|trans|rewrite|injection)\\b"
+        }
+      ]
+    },
+    "qualified-constructors": {
+      "patterns": [
+        {
+          "match": "\\b([A-Z][A-Za-z0-9_]*)(\\.)([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "entity.name.type.hoo" },
+            "2": { "name": "punctuation.accessor.hoo" },
+            "3": { "name": "entity.name.function.hoo" }
+          }
         }
       ]
     },
@@ -118,7 +173,7 @@
     "calls": {
       "patterns": [
         {
-          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "match": "\\b(?!fn\\b|law\\b|type\\b|enum\\b|inductive\\b|mutual\\b|match\\b|if\\b|else\\b|case\\b|let\\b|use\\b|import\\b)([a-z_][A-Za-z0-9_]*)(?=\\s*(?:@\\{[^}]*\\}\\s*)?(?:\\{[^}]*\\}\\s*)*\\()",
           "captures": {
             "1": { "name": "entity.name.function.call.hoo" }
           }
@@ -154,6 +209,10 @@
         {
           "name": "keyword.operator.logical.hoo",
           "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.refinement.hoo",
+          "match": "\\|"
         },
         {
           "name": "keyword.operator.spread.hoo",

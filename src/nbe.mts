@@ -13,6 +13,7 @@ import {
   makeVSort,
   normalizeLevel,
   prettyLevel,
+  prettyLevelInner,
   substLevel,
 } from "./universe.mts";
 
@@ -1468,12 +1469,59 @@ export function conv(depth: number, v1: Value, v2: Value, strictOnly = false): b
   }
 }
 
-export function prettyCore(term: CoreTerm, names: ReadonlyArray<string> = []): string {
+function binPrecedence(op: CoreBinOpKind): number {
+  switch (op) {
+    case "||":
+      return 1;
+    case "&&":
+      return 2;
+    case "==":
+    case "!=":
+    case "<=":
+    case "<":
+    case ">=":
+    case ">":
+      return 3;
+    case "+":
+    case "-":
+      return 4;
+    case "*":
+      return 5;
+  }
+}
+
+function isSimpleRefinementRecord(term: Extract<CoreTerm, { tag: "RecordType" }>): boolean {
+  return (
+    term.fields.length === 2 &&
+    term.fields[0]!.name === "value" &&
+    term.fields[1]!.name === "prf" &&
+    Boolean(term.fields[1]!.isProp)
+  );
+}
+
+function isBoolTrueEqType(term: Extract<CoreTerm, { tag: "EqType" }>): boolean {
+  return (
+    term.ty.tag === "PrimType" &&
+    term.ty.kind === "Bool" &&
+    term.right.tag === "Lit" &&
+    term.right.lit.tag === "Bool" &&
+    term.right.lit.value === true &&
+    !(term.left.tag === "Lit" && term.left.lit.tag === "Bool")
+  );
+}
+
+export function prettyCore(
+  term: CoreTerm,
+  names: ReadonlyArray<string> = [],
+  minPrec = 0,
+): string {
   switch (term.tag) {
     case "Var":
       return names[names.length - 1 - term.index] ?? term.debugName ?? `#${term.index}`;
     case "Global":
-      return term.name;
+      return term.univArgs && term.univArgs.length > 0
+        ? `${term.name}@{${term.univArgs.map((u) => prettyLevelInner(u)).join(", ")}}`
+        : term.name;
     case "Sort":
       return prettyLevel(levelOfSort(term));
     case "PrimType":
@@ -1492,40 +1540,89 @@ export function prettyCore(term: CoreTerm, names: ReadonlyArray<string> = []): s
           return "unit";
       }
     case "Pi": {
-      const dom = prettyCore(term.domain, names);
-      const cod = prettyCore(term.codomain, [...names, term.name]);
-      return term.name === "_" ? `(${dom} -> ${cod})` : `((${term.name}: ${dom}) -> ${cod})`;
+      if (term.name === "_") {
+        const dom = term.domain.tag === "Pi" ? `(${prettyCore(term.domain, names, 0)})` : prettyCore(term.domain, names, 0);
+        const cod = prettyCore(term.codomain, [...names, term.name], 0);
+        const raw = `${dom} -> ${cod}`;
+        return minPrec > 0 ? `(${raw})` : raw;
+      }
+      const binderParts: string[] = [];
+      const curNames = [...names];
+      let cur: CoreTerm = term;
+      while (cur.tag === "Pi" && cur.name !== "_") {
+        binderParts.push(`${cur.name}: ${prettyCore(cur.domain, curNames, 0)}`);
+        curNames.push(cur.name);
+        cur = cur.codomain;
+      }
+      const cod = prettyCore(cur, curNames, 0);
+      const raw = `(${binderParts.join(", ")}) -> ${cod}`;
+      return minPrec > 0 ? `(${raw})` : raw;
     }
-    case "Lam":
-      return `((${term.name}: ${prettyCore(term.domain, names)}) => ${prettyCore(term.body, [...names, term.name])})`;
+    case "Lam": {
+      const raw = `(${term.name}: ${prettyCore(term.domain, names, 0)}) => ${prettyCore(term.body, [...names, term.name], 0)}`;
+      return minPrec > 0 ? `(${raw})` : raw;
+    }
     case "App":
-      return `${prettyCore(term.fn, names)}(${prettyCore(term.arg, names)})`;
+      return `${prettyCore(term.fn, names, 10)}(${prettyCore(term.arg, names, 0)})`;
     case "Let":
-      return `let ${term.name} = ${prettyCore(term.val, names)}; ${prettyCore(term.body, [...names, term.name])}`;
+      return `let ${term.name} = ${prettyCore(term.val, names, 0)}; ${prettyCore(term.body, [...names, term.name], 0)}`;
     case "If":
-      return `if ${prettyCore(term.cond, names)} { ${prettyCore(term.thenBranch, names)} } else { ${prettyCore(term.elseBranch, names)} }`;
-    case "RecordType":
-      return `{ ${term.fields.map((f) => `${f.name}: ${prettyCore(f.ty, names)}`).join(", ")} }`;
+      return `if ${prettyCore(term.cond, names, 0)} { ${prettyCore(term.thenBranch, names, 0)} } else { ${prettyCore(term.elseBranch, names, 0)} }`;
+    case "RecordType": {
+      if (isSimpleRefinementRecord(term)) {
+        const baseStr = prettyCore(term.fields[0]!.ty, names, 0);
+        const prfTy = term.fields[1]!.ty;
+        const unwrappedPrf = prfTy.tag === "EqType" && isBoolTrueEqType(prfTy) ? prfTy.left : prfTy;
+        if (unwrappedPrf.tag === "Let" && unwrappedPrf.val.tag === "Var" && unwrappedPrf.val.index === 0) {
+          const predStr = prettyCore(unwrappedPrf.body, [...names, "value", unwrappedPrf.name], 0);
+          return `{ ${unwrappedPrf.name}: ${baseStr} | ${predStr} }`;
+        }
+        const predStr = prettyCore(unwrappedPrf, [...names, "value"], 0);
+        return `{ value: ${baseStr} | ${predStr} }`;
+      }
+      const curNames = [...names];
+      const parts: string[] = [];
+      for (const f of term.fields) {
+        parts.push(`${f.name}: ${prettyCore(f.ty, curNames, 0)}`);
+        curNames.push(f.name);
+      }
+      return `{ ${parts.join(", ")} }`;
+    }
     case "RecordLit":
-      return `{ ${term.fields.map((f) => `${f.name}: ${prettyCore(f.val, names)}`).join(", ")} }`;
+      return `{ ${term.fields.map((f) => `${f.name}: ${prettyCore(f.val, names, 0)}`).join(", ")} }`;
     case "Field":
-      return `${prettyCore(term.target, names)}.${term.field}`;
-    case "EnumType":
+      return `${prettyCore(term.target, names, 10)}.${term.field}`;
+    case "EnumType": {
+      const uSuffix = term.univArgs && term.univArgs.length > 0
+        ? `@{${term.univArgs.map((u) => prettyLevelInner(u)).join(", ")}}`
+        : "";
       return term.typeArgs && term.typeArgs.length > 0
-        ? `${term.enumName}(${term.typeArgs.map((a) => prettyCore(a, names)).join(", ")})`
-        : term.enumName;
+        ? `${term.enumName}${uSuffix}(${term.typeArgs.map((a) => prettyCore(a, names, 0)).join(", ")})`
+        : `${term.enumName}${uSuffix}`;
+    }
     case "EnumVal":
       return term.fields.length === 0
         ? `${term.enumName}.${term.variant}`
-        : `${term.enumName}.${term.variant}(${term.fields.map((f) => prettyCore(f.val, names)).join(", ")})`;
+        : `${term.enumName}.${term.variant}(${term.fields.map((f) => prettyCore(f.val, names, 0)).join(", ")})`;
     case "Match":
-      return `match ${prettyCore(term.scrutinee, names)} { ... }`;
-    case "Unary":
-      return `${term.op}${prettyCore(term.expr, names)}`;
-    case "Bin":
-      return `(${prettyCore(term.left, names)} ${term.op} ${prettyCore(term.right, names)})`;
-    case "EqType":
-      return `${prettyCore(term.left, names)} === ${prettyCore(term.right, names)}`;
+      return `match ${prettyCore(term.scrutinee, names, 0)} { ... }`;
+    case "Unary": {
+      const inner = prettyCore(term.expr, names, 6);
+      return `${term.op}${inner}`;
+    }
+    case "Bin": {
+      const prec = binPrecedence(term.op);
+      const rightMin = term.op === "+" || term.op === "*" || term.op === "&&" || term.op === "||" ? prec : prec + 1;
+      const raw = `${prettyCore(term.left, names, prec)} ${term.op} ${prettyCore(term.right, names, rightMin)}`;
+      return prec < minPrec ? `(${raw})` : raw;
+    }
+    case "EqType": {
+      if (isBoolTrueEqType(term)) {
+        return prettyCore(term.left, names, minPrec);
+      }
+      const raw = `${prettyCore(term.left, names, 3)} === ${prettyCore(term.right, names, 3)}`;
+      return minPrec > 2 ? `(${raw})` : raw;
+    }
     case "Refl":
       return "refl";
     case "Proof":
@@ -1533,6 +1630,30 @@ export function prettyCore(term: CoreTerm, names: ReadonlyArray<string> = []): s
   }
 }
 
+export function prettyTypeMultiLine(
+  term: CoreTerm,
+  names: ReadonlyArray<string> = [],
+): string {
+  if (term.tag === "RecordType" && !isSimpleRefinementRecord(term) && term.fields.length >= 2) {
+    const curNames = [...names];
+    const lines: string[] = [];
+    for (const f of term.fields) {
+      lines.push(`  ${f.name}: ${prettyCore(f.ty, curNames, 0)},`);
+      curNames.push(f.name);
+    }
+    return `{\n${lines.join("\n")}\n}`;
+  }
+  return prettyCore(term, names, 0);
+}
+
 export function prettyValue(depth: number, val: Value, names: ReadonlyArray<string> = []): string {
   return prettyCore(quote(depth, val), names);
+}
+
+export function prettyValueMultiLine(
+  depth: number,
+  val: Value,
+  names: ReadonlyArray<string> = [],
+): string {
+  return prettyTypeMultiLine(quote(depth, val), names);
 }

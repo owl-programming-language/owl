@@ -20,7 +20,10 @@ import {
   extractNatPred,
   instantiateRecordFields,
   makeNeutralVar,
+  prettyCore,
+  prettyTypeMultiLine,
   prettyValue,
+  prettyValueMultiLine,
   quote,
   substUnivInCore,
   type GlobalEnumDef,
@@ -30,6 +33,7 @@ import {
   type GlobalFnDef,
   type GlobalFnParam,
   type GlobalLawDef,
+  type GlobalTypeDef,
   type Neutral,
   type Value,
   type VType,
@@ -110,6 +114,8 @@ export interface AnalysisCollector {
   scopeAtCompletion: ScopeSymbolInfo[];
 }
 
+export type BindingKind = "parameter" | "let" | "pattern" | "field" | "index" | "match";
+
 export interface LocalBinding {
   readonly name: string;
   readonly ty: VType;
@@ -117,6 +123,7 @@ export interface LocalBinding {
   readonly isProp: boolean;
   readonly level: number;
   readonly defSpan?: Span;
+  readonly bindingKind?: BindingKind;
   readonly rootParamIndex?: number;
   readonly subtermOfParam?: number;
 }
@@ -183,7 +190,11 @@ function pushLocal(
   ty: VType,
   isProp: boolean,
   defSpan?: Span,
-  provenance?: { readonly rootParamIndex?: number; readonly subtermOfParam?: number },
+  provenance?: {
+    readonly rootParamIndex?: number;
+    readonly subtermOfParam?: number;
+    readonly kind?: BindingKind;
+  },
 ): CheckCtx {
   const level = ctx.env.length;
   const tyCore = quote(level, ty);
@@ -201,6 +212,7 @@ function pushLocal(
         isProp,
         level,
         ...(defSpan !== undefined ? { defSpan } : {}),
+        ...(provenance?.kind !== undefined ? { bindingKind: provenance.kind } : {}),
         ...(provenance?.rootParamIndex !== undefined ? { rootParamIndex: provenance.rootParamIndex } : {}),
         ...(provenance?.subtermOfParam !== undefined ? { subtermOfParam: provenance.subtermOfParam } : {}),
       },
@@ -296,6 +308,134 @@ function formatTypeCode(ctx: CheckCtx, val: VType): string {
   return prettyValue(ctx.env.length, val, localNames(ctx));
 }
 
+function hooBlock(code: string): string {
+  return `\`\`\`hoo\n${code}\n\`\`\``;
+}
+
+function formatUnivSuffix(univParams?: ReadonlyArray<string>): string {
+  return univParams && univParams.length > 0 ? `@{${univParams.join(", ")}}` : "";
+}
+
+function formatCallableParamsAndBinders(
+  univParams: ReadonlyArray<string> | undefined,
+  params: ReadonlyArray<GlobalFnParam>,
+): { readonly head: string; readonly bodyNames: string[] } {
+  const implParts: string[] = [];
+  const explParts: string[] = [];
+  const bodyNames: string[] = [];
+  for (const p of params) {
+    const tyStr = prettyCore(p.ty, bodyNames);
+    if (p.implicit) {
+      implParts.push(`${p.name}: ${tyStr}`);
+    } else {
+      explParts.push(`${p.name}: ${tyStr}`);
+    }
+    bodyNames.push(p.name);
+  }
+  const uSuffix = formatUnivSuffix(univParams);
+  const implStr = implParts.length > 0 ? `{${implParts.join(", ")}}` : "";
+  const explStr = `(${explParts.join(", ")})`;
+  const multilineExpl =
+    explParts.length >= 2 && `${uSuffix}${implStr}${explStr}`.length > 68
+      ? `(\n  ${explParts.join(",\n  ")},\n)`
+      : explStr;
+  return { head: `${uSuffix}${implStr}${multilineExpl}`, bodyNames };
+}
+
+function formatTypeAliasHover(name: string, def: GlobalTypeDef): string {
+  const uSuffix = formatUnivSuffix(def.univParams);
+  if (def.fullTerm) {
+    let cur = def.fullTerm;
+    const paramParts: string[] = [];
+    const names: string[] = [];
+    while (cur.tag === "Lam") {
+      paramParts.push(`${cur.name}: ${prettyCore(cur.domain, names)}`);
+      names.push(cur.name);
+      cur = cur.body;
+    }
+    const paramStr = paramParts.length > 0 ? `(${paramParts.join(", ")})` : "";
+    const bodyStr = prettyTypeMultiLine(cur, names);
+    return hooBlock(`type ${name}${uSuffix}${paramStr} = ${bodyStr}`);
+  }
+  return hooBlock(`type ${name}${uSuffix} = ${prettyValueMultiLine(0, def.value, [])}`);
+}
+
+function formatEnumHover(def: GlobalEnumDef): string {
+  const isInductive =
+    def.indices.length > 0 ||
+    (def.univParams?.length ?? 0) > 0 ||
+    def.variants.some((v) => v.fields.some((f) => mentionsAnyInductive(new Set([def.name]), f.ty)));
+  const kw = isInductive ? "inductive" : "enum";
+  const uSuffix = formatUnivSuffix(def.univParams);
+  const headerNames: string[] = [];
+  const headerParts: string[] = [];
+  for (const p of def.params) {
+    headerParts.push(`${p.name}: ${prettyCore(p.ty, headerNames)}`);
+    headerNames.push(p.name);
+  }
+  for (const idx of def.indices) {
+    headerParts.push(`${idx.name}: ${prettyCore(idx.ty, headerNames)}`);
+    headerNames.push(idx.name);
+  }
+  const headerParams = headerParts.length > 0 ? `(${headerParts.join(", ")})` : "";
+  const sortExpr = def.sortLevelExpr ?? { tag: "Lit" as const, value: def.sortLevel };
+  const isDefaultSort = sortExpr.tag === "Lit" && sortExpr.value === 1;
+  const sortSuffix = isDefaultSort ? "" : ` : ${prettyCore(makeSortCore(sortExpr), [])}`;
+
+  const paramNamesOnly = def.params.map((p) => p.name);
+  const maxShow = 10;
+  const shown = def.variants.slice(0, maxShow).map((v) => {
+    const fNames = [...paramNamesOnly];
+    const implF: string[] = [];
+    const explF: string[] = [];
+    for (const f of v.fields) {
+      const fTyStr = prettyCore(f.ty, fNames);
+      if (f.implicit) {
+        implF.push(`${f.name}: ${fTyStr}`);
+      } else {
+        explF.push(`${f.name}: ${fTyStr}`);
+      }
+      fNames.push(f.name);
+    }
+    const implStr = implF.length > 0 ? ` {${implF.join(", ")}}` : "";
+    const explStr = explF.length > 0 ? `(${explF.join(", ")})` : "";
+    const retStr =
+      v.returnIndices && v.returnIndices.length > 0
+        ? ` : ${def.name}(${[...paramNamesOnly, ...v.returnIndices.map((ri) => prettyCore(ri, fNames))].join(", ")})`
+        : "";
+    return `  ${v.name}${implStr}${explStr}${retStr},`;
+  });
+  if (def.variants.length > maxShow) {
+    shown.push(`  // ... ${def.variants.length - maxShow} more`);
+  }
+  return hooBlock(`${kw} ${def.name}${uSuffix}${headerParams}${sortSuffix} {\n${shown.join("\n")}\n}`);
+}
+
+function formatFnHover(name: string, def: GlobalFnDef): string {
+  const { head, bodyNames } = formatCallableParamsAndBinders(def.univParams, def.params);
+  const retStr = prettyCore(def.retType, bodyNames);
+  return hooBlock(`fn ${name}${head} -> ${retStr}`);
+}
+
+function formatLawHover(
+  name: string,
+  univParams: ReadonlyArray<string> | undefined,
+  params: ReadonlyArray<GlobalFnParam>,
+  goalCore: CoreTerm,
+  badge?: "verified" | "failed",
+): string {
+  const { head, bodyNames } = formatCallableParamsAndBinders(univParams, params);
+  const goalStr = prettyCore(goalCore, bodyNames);
+  const sig = hooBlock(`law ${name}${head} : ${goalStr}`);
+  if (badge === "verified") {
+    return `${sig}\n\n✅ *Verified Law*`;
+  }
+  if (badge === "failed") {
+    return `${sig}\n\n❌ *Proof Failed*`;
+  }
+  return sig;
+}
+
 function recordProofState(
   ctx: CheckCtx,
   span: Span | undefined,
@@ -307,19 +447,17 @@ function recordProofState(
   }
   const hyps = ctx.locals
     .filter((b) => b.isProp && !b.name.startsWith("_"))
-    .map((b) => `- \`${b.name} : ${formatTypeCode(ctx, b.ty)}\``);
-  const hypBlock = hyps.length > 0 ? hyps.join("\n") : "- *(none)*";
+    .map((b) => `//   ${b.name} : ${formatTypeCode(ctx, b.ty)}`);
   const goalStr = formatTypeCode(ctx, goal);
-  const md = [
-    `**Proof State** (\`${tacticLabel}\`)`,
-    "",
-    "**Hypotheses:**",
-    hypBlock,
-    "",
-    "**Goal:**",
-    "```owl",
+  const lines = [
+    ...(hyps.length > 0 ? ["// Hypotheses:", ...hyps, ""] : ["// Hypotheses: (none)", ""]),
+    "// ⊢ Goal:",
     goalStr,
-    "```",
+  ];
+  const md = [
+    hooBlock(lines.join("\n")),
+    "",
+    `*Proof State* (\`${tacticLabel}\`)`,
   ].join("\n");
   recordHover(ctx, span, md);
 }
@@ -483,11 +621,11 @@ function checkIsType(
         recordHover(
           curCtx,
           f.span,
-          `\`\`\`owl\n(field) ${f.name}: ${prettyValue(curCtx.env.length, res.value, localNames(curCtx))}\n\`\`\``,
+          hooBlock(`(field) ${f.name}: ${prettyValue(curCtx.env.length, res.value, localNames(curCtx))}`),
           f.span,
         );
       }
-      curCtx = pushLocal(curCtx, f.name, res.value, fieldIsProp, f.span);
+      curCtx = pushLocal(curCtx, f.name, res.value, fieldIsProp, f.span, { kind: "field" });
     }
     const term: CoreTerm = { tag: "RecordType", fields };
     const value = evalCore(ctx.env, ctx.globals, term);
@@ -679,11 +817,11 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
       recordHover(
         ctx,
         expr.paramSpan,
-        `\`\`\`owl\n(param) ${expr.param}: ${formatTypeCode(ctx, expected.domain)}\n\`\`\``,
+        hooBlock(`(parameter) ${expr.param}: ${formatTypeCode(ctx, expected.domain)}`),
         paramDefSpan,
       );
     }
-    const nextCtx = pushLocal(ctx, expr.param, expected.domain, domIsProp, paramDefSpan);
+    const nextCtx = pushLocal(ctx, expr.param, expected.domain, domIsProp, paramDefSpan, { kind: "parameter" });
     const fresh = nextCtx.env[nextCtx.env.length - 1]!;
     const cod = applyClosure(expected.codomain, fresh);
     const bodyCore = check(nextCtx, expr.body, cod);
@@ -728,7 +866,7 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
       recordHover(
         ctx,
         expr.nameSpan,
-        `\`\`\`owl\n(let) ${expr.name}: ${formatTypeCode(ctx, valTy)}\n\`\`\``,
+        hooBlock(`(let) ${expr.name}: ${formatTypeCode(ctx, valTy)}`),
         expr.nameSpan,
       );
     }
@@ -744,6 +882,7 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
           tyCore: quote(ctx.env.length, valTy),
           isProp,
           level: ctx.env.length,
+          bindingKind: "let",
           ...(expr.nameSpan !== undefined ? { defSpan: expr.nameSpan } : {}),
         },
       ],
@@ -815,7 +954,7 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
           recordHover(
             ctx,
             ov.span,
-            `\`\`\`owl\n(field) ${ef.name}: ${prettyValue(ctx.env.length, expFieldTy, localNames(ctx))}\n\`\`\``,
+            hooBlock(`(field) ${ef.name}: ${prettyValue(ctx.env.length, expFieldTy, localNames(ctx))}`),
             fieldDefMap?.get(ef.name),
             fieldUriMap?.get(ef.name),
           );
@@ -1948,11 +2087,11 @@ function checkExprWithMetaTy(
       recordHover(
         ctx,
         argExpr.paramSpan,
-        `\`\`\`owl\n(param) ${argExpr.param}: ${formatTypeCode(ctx, curTy.domain)}\n\`\`\``,
+        hooBlock(`(parameter) ${argExpr.param}: ${formatTypeCode(ctx, curTy.domain)}`),
         paramDefSpan,
       );
     }
-    const nextCtx = pushLocal(ctx, argExpr.param, curTy.domain, domIsProp, paramDefSpan);
+    const nextCtx = pushLocal(ctx, argExpr.param, curTy.domain, domIsProp, paramDefSpan, { kind: "parameter" });
     const bodyInf = infer(nextCtx, argExpr.body);
     const fresh = nextCtx.env[nextCtx.env.length - 1]!;
     const codPattern = applyClosure(curTy.codomain, fresh);
@@ -2277,7 +2416,7 @@ function tryElaborateSpine(
     recordHover(
       ctx,
       headVar.span,
-      `\`\`\`owl\nenum ${enumDef.name}${enumDef.params.length > 0 ? `(${enumDef.params.map((p) => p.name).join(", ")})` : ""} { ${enumDef.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+      formatEnumHover(enumDef),
       ctx.collector?.defSpans.get(enumDef.name),
       ctx.collector?.defUris.get(enumDef.name),
     );
@@ -2287,7 +2426,7 @@ function tryElaborateSpine(
     recordHover(
       ctx,
       headField.span,
-      `\`\`\`owl\n${enumDef.name}.${variant.name}: ${prettyValue(ctx.env.length, ctorInfo.ty, localNames(ctx))}\n\`\`\``,
+      hooBlock(`(variant) ${enumDef.name}.${variant.name}: ${prettyValue(ctx.env.length, ctorInfo.ty, localNames(ctx))}`),
       vDefSpan,
       vDefUri,
     );
@@ -2626,7 +2765,7 @@ function tryElaborateSpine(
     recordHover(
       ctx,
       modHoverInfo.span,
-      `\`\`\`owl\nmodule ${modHoverInfo.modName}\n\`\`\``,
+      hooBlock(`(module) ${modHoverInfo.modName}`),
       modHoverInfo.uri ? { line: 1, col: 1, offset: 0, length: 0 } : undefined,
       modHoverInfo.uri,
     );
@@ -2637,7 +2776,7 @@ function tryElaborateSpine(
     recordHover(
       ctx,
       headSpan,
-      `\`\`\`owl\nenum ${targetDeclName}: ${prettyValue(0, enumFullTy, [])}\n\`\`\``,
+      formatEnumHover(targetEnumCtorDef),
       defSpan,
       defUri,
     );
@@ -2666,7 +2805,7 @@ function tryElaborateSpine(
     recordHover(
       ctx,
       headSpan,
-      `\`\`\`owl\ntype ${targetDeclName}: ${prettyValue(0, targetTypeDef.ty, [])}\n\`\`\``,
+      formatTypeAliasHover(targetDeclName, targetTypeDef),
       defSpan,
       defUri,
     );
@@ -2696,12 +2835,12 @@ function tryElaborateSpine(
   }
 
   const resolvedDef = targetDef!;
-  const fullTyVal = evalCore([], evalGlobals, resolvedDef.fullType);
-  const kw = resolvedDef.tag === "Law" ? "law" : "fn";
   recordHover(
     ctx,
     headSpan,
-    `\`\`\`owl\n${kw} ${targetDeclName}: ${prettyValue(0, fullTyVal, [])}\n\`\`\``,
+    resolvedDef.tag === "Law"
+      ? formatLawHover(targetDeclName, resolvedDef.univParams, resolvedDef.params, resolvedDef.goal)
+      : formatFnHover(targetDeclName, resolvedDef),
     defSpan,
     defUri,
   );
@@ -2837,7 +2976,7 @@ function checkMatch(
           throw new OwlError("Type", `Nat 'Zero' case expects 0 bindings, got ${c.bindings.length}`, ctx.source, c.span);
         }
         if (c.variantSpan) {
-          recordHover(ctx, c.variantSpan, "```owl\n0n : Nat\n```", c.variantSpan);
+          recordHover(ctx, c.variantSpan, hooBlock("0n : Nat"), c.variantSpan);
         }
         if (scrutineeLevel >= 0) {
           branchCtx = refineCtxAtLevel(branchCtx, scrutineeLevel, { tag: "VNat", value: 0n });
@@ -2849,10 +2988,10 @@ function checkMatch(
         const kName = c.bindings[0]!;
         const kSpan = c.bindingSpans?.[0];
         if (c.variantSpan) {
-          recordHover(ctx, c.variantSpan, "```owl\nSucc(k: Nat) : Nat\n```", c.variantSpan);
+          recordHover(ctx, c.variantSpan, hooBlock("Succ(k: Nat) : Nat"), c.variantSpan);
         }
         if (kSpan) {
-          recordHover(branchCtx, kSpan, `\`\`\`owl\n(pattern) ${kName}: Nat\n\`\`\``, kSpan);
+          recordHover(branchCtx, kSpan, hooBlock(`(pattern) ${kName}: Nat`), kSpan);
         }
         branchCtx = pushLocal(
           branchCtx,
@@ -2860,7 +2999,7 @@ function checkMatch(
           { tag: "VPrimType", kind: "Nat" },
           false,
           kSpan,
-          inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : undefined,
+          { kind: "pattern", ...(inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : {}) },
         );
         const kVar = branchCtx.env[branchCtx.env.length - 1]!;
         if (scrutineeLevel >= 0) {
@@ -2934,11 +3073,11 @@ function checkMatch(
       recordHover(
         ctx,
         expr.asSpan,
-        `\`\`\`owl\n(match) ${asName}: ${formatTypeCode(ctx, scrut.ty)}\n\`\`\``,
+        hooBlock(`(match) ${asName}: ${formatTypeCode(ctx, scrut.ty)}`),
         expr.asSpan,
       );
     }
-    const motiveCtx = pushLocal(ctx, asName, scrut.ty, isPropType(ctx, scrut.ty), expr.asSpan);
+    const motiveCtx = pushLocal(ctx, asName, scrut.ty, isPropType(ctx, scrut.ty), expr.asSpan, { kind: "match" });
     const mRes = checkIsType(motiveCtx, expr.returnMotive);
     motiveInfo = { term: mRes.term, sortLevel: mRes.sortLevel };
     expected = evalCore([...ctx.env, scrutVal], ctx.globals, mRes.term);
@@ -3056,7 +3195,7 @@ function checkMatch(
       recordHover(
         ctx,
         c.qualifierSpan,
-        `\`\`\`owl\nenum ${enumName} { ${enumDef.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+        formatEnumHover(enumDef),
         ctx.collector?.defSpans.get(enumName),
         ctx.collector?.defUris.get(enumName),
       );
@@ -3075,7 +3214,7 @@ function checkMatch(
         hoverNames.push(f.name);
       }
       const sig = vExplFields.length === 0 ? `${enumName}.${vDef.name}` : `${enumName}.${vDef.name}(${fieldsSigParts.join(", ")})`;
-      recordHover(ctx, c.variantSpan, `\`\`\`owl\n(variant) ${sig}\n\`\`\``, variantDefSpan, variantDefUri);
+      recordHover(ctx, c.variantSpan, hooBlock(`(variant) ${sig}`), variantDefSpan, variantDefUri);
     }
 
     let branchCtx = ctx;
@@ -3089,7 +3228,7 @@ function checkMatch(
         recordHover(
           branchCtx,
           bSpan,
-          `\`\`\`owl\n(pattern) ${bName}: ${prettyValue(branchCtx.env.length, fTy, localNames(branchCtx))}\n\`\`\``,
+          hooBlock(`(pattern) ${bName}: ${prettyValue(branchCtx.env.length, fTy, localNames(branchCtx))}`),
           bSpan,
         );
       }
@@ -3099,7 +3238,7 @@ function checkMatch(
         fTy,
         Boolean(fDef.isProp) || isPropType(branchCtx, fTy),
         bSpan,
-        inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : undefined,
+        { kind: "pattern", ...(inheritedSubtermParam !== undefined ? { subtermOfParam: inheritedSubtermParam } : {}) },
       );
       rawFieldVars.push(branchCtx.env[branchCtx.env.length - 1]!);
     }
@@ -3351,10 +3490,11 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       for (let i = ctx.locals.length - 1; i >= 0; i--) {
         const b = ctx.locals[i]!;
         if (b.name === expr.name && b.level >= 0) {
+          const prefix = b.bindingKind ? `(${b.bindingKind}) ` : "";
           recordHover(
             ctx,
             expr.span,
-            `\`\`\`owl\n${b.name}: ${formatTypeCode(ctx, b.ty)}\n\`\`\``,
+            hooBlock(`${prefix}${b.name}: ${formatTypeCode(ctx, b.ty)}`),
             b.defSpan,
           );
           return {
@@ -3394,7 +3534,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.span,
-            `\`\`\`owl\nfn ${expr.name}: ${prettyValue(0, fnTy, [])}\n\`\`\``,
+            formatFnHover(expr.name, g),
             defSpan,
             defUri,
           );
@@ -3407,7 +3547,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.span,
-            `\`\`\`owl\ntype ${expr.name} = ${prettyValue(0, g.value, [])}\n\`\`\``,
+            formatTypeAliasHover(expr.name, g),
             defSpan,
             defUri,
           );
@@ -3420,7 +3560,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.span,
-            `\`\`\`owl\nenum ${expr.name}${(g.params.length + g.indices.length) > 0 ? `(${[...g.params, ...g.indices].map((p) => p.name).join(", ")})` : ""} { ${g.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+            formatEnumHover(g),
             defSpan,
             defUri,
           );
@@ -3440,7 +3580,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.span,
-            `\`\`\`owl\nlaw ${expr.name}: ${prettyValue(0, lawTy, [])}\n\`\`\``,
+            formatLawHover(expr.name, g.univParams, g.params, g.goal),
             defSpan,
             defUri,
           );
@@ -3461,11 +3601,11 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
         recordHover(
           ctx,
           expr.paramSpan,
-          `\`\`\`owl\n(param) ${expr.param}: ${formatTypeCode(ctx, dom.value)}\n\`\`\``,
+          hooBlock(`(parameter) ${expr.param}: ${formatTypeCode(ctx, dom.value)}`),
           paramDefSpan,
         );
       }
-      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, paramDefSpan);
+      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, paramDefSpan, { kind: "parameter" });
       const cod = checkIsType(nextCtx, expr.codomain);
       const piSort = piSortLevel(dom.sortExpr, cod.sortExpr);
       return {
@@ -3490,11 +3630,11 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
         recordHover(
           ctx,
           expr.paramSpan,
-          `\`\`\`owl\n(param) ${expr.param}: ${formatTypeCode(ctx, dom.value)}\n\`\`\``,
+          hooBlock(`(parameter) ${expr.param}: ${formatTypeCode(ctx, dom.value)}`),
           paramDefSpan,
         );
       }
-      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, paramDefSpan);
+      const nextCtx = pushLocal(ctx, expr.param, dom.value, domIsProp, paramDefSpan, { kind: "parameter" });
       const body = infer(nextCtx, expr.body);
       const codCore = quote(nextCtx.env.length, body.ty);
       return {
@@ -3552,7 +3692,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
         recordHover(
           ctx,
           expr.nameSpan,
-          `\`\`\`owl\n(let) ${expr.name}: ${formatTypeCode(ctx, valTy)}\n\`\`\``,
+          hooBlock(`(let) ${expr.name}: ${formatTypeCode(ctx, valTy)}`),
           expr.nameSpan,
         );
       }
@@ -3568,6 +3708,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             tyCore: quote(ctx.env.length, valTy),
             isProp,
             level: ctx.env.length,
+            bindingKind: "let",
             ...(expr.nameSpan !== undefined ? { defSpan: expr.nameSpan } : {}),
           },
         ],
@@ -3633,7 +3774,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             recordHover(
               ctx,
               f.span,
-              `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, bf.ty, localNames(ctx))}\n\`\`\``,
+              hooBlock(`(field) ${f.name}: ${prettyValue(ctx.env.length, bf.ty, localNames(ctx))}`),
               fieldDefMap?.get(f.name),
               fieldUriMap?.get(f.name),
             );
@@ -3689,7 +3830,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             f.span,
-            `\`\`\`owl\n(field) ${f.name}: ${prettyValue(ctx.env.length, f.res.ty, localNames(ctx))}\n\`\`\``,
+            hooBlock(`(field) ${f.name}: ${prettyValue(ctx.env.length, f.res.ty, localNames(ctx))}`),
             fieldDefMap?.get(f.name),
             fieldUriMap?.get(f.name),
           );
@@ -3730,7 +3871,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.target.span,
-            `\`\`\`owl\nenum ${g.name}${g.params.length > 0 ? `(${g.params.map((p) => p.name).join(", ")})` : ""} { ${g.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+            formatEnumHover(g),
             ctx.collector?.defSpans.get(g.name),
             ctx.collector?.defUris.get(g.name),
           );
@@ -3770,8 +3911,8 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             ctx,
             expr.span,
             variant.fields.length === 0
-              ? `\`\`\`owl\n${g.name}.${variant.name}: ${g.name}\n\`\`\``
-              : `\`\`\`owl\n${g.name}.${variant.name}: ${prettyValue(0, built.ty, [])}\n\`\`\``,
+              ? hooBlock(`(variant) ${g.name}.${variant.name}: ${g.name}`)
+              : hooBlock(`(variant) ${g.name}.${variant.name}: ${prettyValue(0, built.ty, [])}`),
             vDefSpan,
             vDefUri,
           );
@@ -3783,7 +3924,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.target.span,
-            `\`\`\`owl\nmodule ${expr.target.name}\n\`\`\``,
+            hooBlock(`(module) ${expr.target.name}`),
             mod.uri ? { line: 1, col: 1, offset: 0, length: 0 } : undefined,
             mod.uri,
           );
@@ -3813,7 +3954,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             recordHover(
               ctx,
               expr.span,
-              `\`\`\`owl\nenum ${entry.name}${entry.params.length > 0 ? `(${entry.params.map((p) => p.name).join(", ")})` : ""} { ${entry.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+              formatEnumHover(entry),
               memberDefSpan,
               memberDefUri,
             );
@@ -3832,7 +3973,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             recordHover(
               ctx,
               expr.span,
-              `\`\`\`owl\ntype ${expr.field} = ${prettyValue(0, entry.value, [])}\n\`\`\``,
+              formatTypeAliasHover(expr.field, entry),
               memberDefSpan,
               memberDefUri,
             );
@@ -3846,7 +3987,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
             recordHover(
               ctx,
               expr.span,
-              `\`\`\`owl\nfn ${expr.field}: ${prettyValue(0, fnTy, [])}\n\`\`\``,
+              formatFnHover(expr.field, entry),
               memberDefSpan,
               memberDefUri,
             );
@@ -3859,7 +4000,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.span,
-            `\`\`\`owl\nlaw ${expr.field}: ${prettyValue(0, lawTy, [])}\n\`\`\``,
+            formatLawHover(expr.field, entry.univParams, entry.params, entry.goal),
             memberDefSpan,
             memberDefUri,
           );
@@ -3912,7 +4053,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
           recordHover(
             ctx,
             expr.span,
-            `\`\`\`owl\n${enumDef.name}.${variant.name}: ${prettyValue(ctx.env.length, built.ty, localNames(ctx))}\n\`\`\``,
+            hooBlock(`(variant) ${enumDef.name}.${variant.name}: ${prettyValue(ctx.env.length, built.ty, localNames(ctx))}`),
             vDefSpan,
             vDefUri,
           );
@@ -3948,7 +4089,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
       recordHover(
         ctx,
         expr.span,
-        `\`\`\`owl\n(field) ${expr.field}: ${prettyValue(ctx.env.length, f.ty, localNames(ctx))}\n\`\`\``,
+        hooBlock(`(field) ${expr.field}: ${prettyValue(ctx.env.length, f.ty, localNames(ctx))}`),
         fieldDefMap?.get(expr.field),
         fieldUriMap?.get(expr.field),
       );
@@ -4204,7 +4345,7 @@ function checkParamsHeader(
       recordHover(
         curCtx,
         p.span,
-        `\`\`\`owl\n(param) ${p.name}: ${formatTypeCode(curCtx, tyInfo.value)}\n\`\`\``,
+        hooBlock(`(parameter) ${p.name}: ${formatTypeCode(curCtx, tyInfo.value)}`),
         p.span,
       );
     }
@@ -4214,7 +4355,7 @@ function checkParamsHeader(
       tyInfo.value,
       isProp,
       p.span,
-      markRootParams ? { rootParamIndex: i } : undefined,
+      { kind: "parameter", ...(markRootParams ? { rootParamIndex: i } : {}) },
     );
   }
 
@@ -4336,19 +4477,15 @@ function bindImportedItems(
       }
     }
 
-    const evalGlobals =
-      entry.tag === "Fn" || entry.tag === "Law"
-        ? (entry.moduleGlobals ?? mod.checked.globals)
-        : mod.checked.globals;
-    let hoverMd = `\`\`\`owl\n${item.imported}\n\`\`\``;
+    let hoverMd = hooBlock(item.imported);
     if (entry.tag === "TypeAlias") {
-      hoverMd = `\`\`\`owl\ntype ${item.imported} = ${prettyValue(0, entry.value, [])}\n\`\`\``;
+      hoverMd = formatTypeAliasHover(item.imported, entry);
     } else if (entry.tag === "Enum") {
-      hoverMd = `\`\`\`owl\nenum ${entry.name} { ${entry.variants.map((v) => v.name).join(", ")} }\n\`\`\``;
+      hoverMd = formatEnumHover(entry);
     } else if (entry.tag === "Fn") {
-      hoverMd = `\`\`\`owl\nfn ${item.imported}: ${prettyValue(0, evalCore([], evalGlobals, entry.fullType), [])}\n\`\`\``;
+      hoverMd = formatFnHover(item.imported, entry);
     } else if (entry.tag === "Law") {
-      hoverMd = `\`\`\`owl\nlaw ${item.imported}: ${prettyValue(0, evalCore([], evalGlobals, entry.fullType), [])}\n\`\`\``;
+      hoverMd = formatLawHover(item.imported, entry.univParams, entry.params, entry.goal);
     }
     recordHover(ctx, item.importedSpan, hoverMd, localDefSpan, remoteDefUri);
     if (item.localSpan.offset !== item.importedSpan.offset) {
@@ -4431,11 +4568,11 @@ function prepareEnumHeader(
       recordHover(
         enumParamCtx,
         p.span,
-        `\`\`\`owl\n(param) ${p.name}: ${formatTypeCode(enumParamCtx, pInfo.value)}\n\`\`\``,
+        hooBlock(`(parameter) ${p.name}: ${formatTypeCode(enumParamCtx, pInfo.value)}`),
         p.span,
       );
     }
-    enumParamCtx = pushLocal(enumParamCtx, p.name, pInfo.value, isProp, p.span);
+    enumParamCtx = pushLocal(enumParamCtx, p.name, pInfo.value, isProp, p.span, { kind: "parameter" });
   }
 
   let enumHeaderCtx = enumParamCtx;
@@ -4450,11 +4587,11 @@ function prepareEnumHeader(
       recordHover(
         enumHeaderCtx,
         idxP.span,
-        `\`\`\`owl\n(index) ${idxP.name}: ${formatTypeCode(enumHeaderCtx, iInfo.value)}\n\`\`\``,
+        hooBlock(`(index) ${idxP.name}: ${formatTypeCode(enumHeaderCtx, iInfo.value)}`),
         idxP.span,
       );
     }
-    enumHeaderCtx = pushLocal(enumHeaderCtx, idxP.name, iInfo.value, isProp, idxP.span);
+    enumHeaderCtx = pushLocal(enumHeaderCtx, idxP.name, iInfo.value, isProp, idxP.span, { kind: "index" });
   }
 
   let targetSortExpr: LevelExpr = { tag: "Lit", value: 1 };
@@ -4665,7 +4802,7 @@ function finalizeEnumDeclVariants(
         hoverEnv.push(makeNeutralVar(enumParamCtx.env.length + fi, fd.name, fv));
       }
       const sig = fieldsParts.length === 0 ? v.name : `${v.name}(${fieldsParts.join(", ")})`;
-      recordHover(ctx, v.nameSpan, `\`\`\`owl\n(variant) ${decl.name}.${sig}\n\`\`\``, v.nameSpan);
+      recordHover(ctx, v.nameSpan, hooBlock(`(variant) ${decl.name}.${sig}`), v.nameSpan);
     }
   }
 
@@ -4830,7 +4967,7 @@ export function checkProgram(
             recordHover(
               ctx,
               decl.specifierSpan,
-              `\`\`\`owl\nmodule "${decl.specifier}"\n\`\`\``,
+              hooBlock(`(module) "${decl.specifier}"`),
               { line: 1, col: 1, offset: 0, length: 0 },
               mod.uri,
             );
@@ -4857,7 +4994,7 @@ export function checkProgram(
           recordHover(
             ctx,
             decl.moduleSpan,
-            `\`\`\`owl\nmodule ${decl.moduleName}\n\`\`\``,
+            hooBlock(`(module) ${decl.moduleName}`),
             mod.uri ? { line: 1, col: 1, offset: 0, length: 0 } : undefined,
             mod.uri,
           );
@@ -4897,7 +5034,7 @@ export function checkProgram(
           }
           const value = evalCore([], ctx.globals, fullTerm);
           const ty = evalCore([], ctx.globals, fullTyCore);
-          ctx.globals.set(decl.name, {
+          const typeAliasDef: GlobalTypeDef = {
             tag: "TypeAlias",
             name: decl.name,
             ...(decl.univParams && decl.univParams.length > 0 ? { univParams: decl.univParams } : {}),
@@ -4905,12 +5042,13 @@ export function checkProgram(
             ty,
             fullTerm,
             fullTyCore,
-          });
+          };
+          ctx.globals.set(decl.name, typeAliasDef);
           declOrder.push(decl.name);
           recordHover(
             ctx,
             decl.nameSpan,
-            `\`\`\`owl\ntype ${decl.name} = ${prettyValue(0, value, [])}\n\`\`\``,
+            formatTypeAliasHover(decl.name, typeAliasDef),
             decl.nameSpan,
           );
           break;
@@ -4932,11 +5070,10 @@ export function checkProgram(
           ctx.globals.set(decl.name, enumDef);
           ctx.enumDefs.set(decl.name, enumDef);
           declOrder.push(decl.name);
-          const allHeaderNames = [...header.neutralParamNames, ...header.neutralIndexNames];
           recordHover(
             ctx,
             decl.nameSpan,
-            `\`\`\`owl\nenum ${decl.name}${allHeaderNames.length > 0 ? `(${allHeaderNames.join(", ")})` : ""} { ${enumDef.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+            formatEnumHover(enumDef),
             decl.nameSpan,
           );
           break;
@@ -4947,14 +5084,6 @@ export function checkProgram(
           const fnUnivSet = validateUnivParams(decl.univParams, source, decl.nameSpan ?? decl.span);
           const fnBaseCtx = withUnivParams(ctx, fnUnivSet);
           const header = checkParamsHeader(fnBaseCtx, decl.params, decl.retType, true);
-          const fnTyVal = evalCore([], ctx.globals, header.fullTypeCore);
-          recordHover(
-            ctx,
-            decl.nameSpan,
-            `\`\`\`owl\nfn ${decl.name}: ${prettyValue(0, fnTyVal, [])}\n\`\`\``,
-            decl.nameSpan,
-          );
-
           const snapshotGlobals = new Map(ctx.globals);
           const placeholderBody = wrapLambdas(header.paramDefs, { tag: "Proof", kind: "Linear" });
           const prelimFn: GlobalFnDef = {
@@ -4969,6 +5098,12 @@ export function checkProgram(
             ...(header.paramDefs.length > 0 ? { recParamIndex: 0 } : {}),
             moduleGlobals: snapshotGlobals,
           };
+          recordHover(
+            ctx,
+            decl.nameSpan,
+            formatFnHover(decl.name, prelimFn),
+            decl.nameSpan,
+          );
           ctx.globals.set(decl.name, prelimFn);
           snapshotGlobals.set(decl.name, prelimFn);
 
@@ -5060,7 +5195,7 @@ export function checkProgram(
             recordHover(
               ctx,
               decl.nameSpan,
-              `✅ **Verified Law** \`${decl.name}\`\n\`\`\`owl\n${goalDisplay}\n\`\`\``,
+              formatLawHover(decl.name, decl.univParams, header.paramDefs, header.retTypeCore, "verified"),
               decl.nameSpan,
             );
           } catch (proofErr) {
@@ -5069,7 +5204,7 @@ export function checkProgram(
               recordHover(
                 ctx,
                 decl.nameSpan,
-                `❌ **Proof Failed** \`${decl.name}\`\n\`\`\`owl\n${goalDisplay}\n\`\`\``,
+                formatLawHover(decl.name, decl.univParams, header.paramDefs, header.retTypeCore, "failed"),
                 decl.nameSpan,
               );
               collector.diagnostics.push({
@@ -5082,6 +5217,7 @@ export function checkProgram(
               throw proofErr;
             }
           }
+          void goalDisplay;
           break;
         }
 
@@ -5137,11 +5273,10 @@ export function checkProgram(
               ctx.globals.set(def.name, def);
               ctx.enumDefs.set(def.name, def);
               declOrder.push(def.name);
-              const allHeaderNames = [...h.neutralParamNames, ...h.neutralIndexNames];
               recordHover(
                 ctx,
                 h.decl.nameSpan,
-                `\`\`\`owl\nenum ${def.name}${allHeaderNames.length > 0 ? `(${allHeaderNames.join(", ")})` : ""} { ${def.variants.map((v) => v.name).join(", ")} }\n\`\`\``,
+                formatEnumHover(def),
                 h.decl.nameSpan,
               );
             }
@@ -5172,13 +5307,6 @@ export function checkProgram(
             mutualTargets.set(d.name, header.paramDefs.length);
 
             if (d.tag === "FnDecl") {
-              const fnTyVal = evalCore([], ctx.globals, header.fullTypeCore);
-              recordHover(
-                ctx,
-                d.nameSpan,
-                `\`\`\`owl\nfn ${d.name}: ${prettyValue(0, fnTyVal, [])}\n\`\`\``,
-                d.nameSpan,
-              );
               const placeholderBody = wrapLambdas(header.paramDefs, { tag: "Proof", kind: "Linear" });
               const prelimFn: GlobalFnDef = {
                 tag: "Fn",
@@ -5192,6 +5320,12 @@ export function checkProgram(
                 ...(header.paramDefs.length > 0 ? { recParamIndex: 0 } : {}),
                 moduleGlobals: snapshotGlobals,
               };
+              recordHover(
+                ctx,
+                d.nameSpan,
+                formatFnHover(d.name, prelimFn),
+                d.nameSpan,
+              );
               preparedFns.push({ decl: d, header, prelimEntry: prelimFn });
               ctx.globals.set(d.name, prelimFn);
               snapshotGlobals.set(d.name, prelimFn);
@@ -5310,9 +5444,10 @@ export function checkProgram(
               recordHover(
                 ctx,
                 lawDecl.nameSpan,
-                `✅ **Verified Law** \`${lawDecl.name}\`\n\`\`\`owl\n${goalDisplay}\n\`\`\``,
+                formatLawHover(lawDecl.name, lawDecl.univParams, item.header.paramDefs, item.header.retTypeCore, "verified"),
                 lawDecl.nameSpan,
               );
+              void goalDisplay;
               declOrder.push(lawDecl.name);
             }
           } catch (mutualErr) {
