@@ -7,6 +7,7 @@ import type {
   SurfaceExpr,
   SurfaceParam,
 } from "./ast.mts";
+import { proveDecide } from "./decide.mts";
 import { OwlError, type Span } from "./errors.mts";
 import { proveLinear } from "./linear.mts";
 import {
@@ -1240,6 +1241,20 @@ function check(ctx: CheckCtx, expr: SurfaceExpr, expected: VType): CoreTerm {
     }
     proveLinear(ctx.env.length, localNames(ctx), collectHypotheses(ctx), expected, ctx.source, expr.span);
     return { tag: "Proof", kind: "Linear" };
+  }
+
+  if (expr.tag === "Decide") {
+    recordProofState(ctx, expr.span, "by decide", expected);
+    if (expected.tag !== "VEqType") {
+      throw new OwlError(
+        "Proof",
+        `'decide' requires an equality / boolean proposition goal, got '${prettyValue(ctx.env.length, expected, localNames(ctx))}'`,
+        ctx.source,
+        expr.span,
+      );
+    }
+    proveDecide(ctx.env, ctx.locals, ctx.globals, ctx.enumDefs, expected, ctx.source, expr.span);
+    return { tag: "Proof", kind: "Decide" };
   }
 
   if (expr.tag === "Sym") {
@@ -4693,6 +4708,7 @@ function infer(ctx: CheckCtx, expr: SurfaceExpr): { readonly term: CoreTerm; rea
 
     case "Refl":
     case "Linear":
+    case "Decide":
     case "Sym":
     case "Trans":
     case "Rewrite":

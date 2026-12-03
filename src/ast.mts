@@ -163,6 +163,7 @@ export type SurfaceExpr =
     }
   | { readonly tag: "Refl"; readonly span?: Span }
   | { readonly tag: "Linear"; readonly span?: Span }
+  | { readonly tag: "Decide"; readonly span?: Span }
   | { readonly tag: "Sym"; readonly proof: SurfaceExpr; readonly span?: Span }
   | {
       readonly tag: "Trans";
@@ -353,4 +354,4 @@ export type CoreTerm =
       readonly right: CoreTerm;
     }
   | { readonly tag: "Refl"; readonly ty: CoreTerm; readonly val: CoreTerm }
-  | { readonly tag: "Proof"; readonly kind: "Linear" | "Absurd" | "Sym" | "Trans" | "Rewrite" | "Injection" };
+  | { readonly tag: "Proof"; readonly kind: "Linear" | "Decide" | "Absurd" | "Sym" | "Trans" | "Rewrite" | "Injection" };

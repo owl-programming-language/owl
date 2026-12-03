@@ -173,6 +173,12 @@ function renderSort(level: number, levelExpr?: LevelExpr): string {
   return level === 0 ? "Prop" : level === 1 ? "Type" : `Type ${level - 1}`;
 }
 
+interface LeanLocalBinderInfo {
+  readonly name: string;
+  readonly ty: SurfaceExpr;
+  readonly isProp: boolean;
+}
+
 interface LeanEmitCtx {
   readonly enumNames: Set<string>;
   readonly enumCtors: Set<string>;
@@ -181,6 +187,11 @@ interface LeanEmitCtx {
   readonly defNames: string[];
   readonly boolFnNames: Set<string>;
   readonly recordTypeNames: ReadonlyMap<string, ReadonlyArray<string>>;
+  readonly typeDecls: Map<string, Extract<SurfaceDecl, { tag: "TypeDecl" }>>;
+  readonly enumDecls: Map<string, Extract<SurfaceDecl, { tag: "EnumDecl" }>>;
+  readonly derivedBeqTypes: Set<string>;
+  readonly localBinders: ReadonlyArray<LeanLocalBinderInfo>;
+  readonly inMutual?: boolean;
   readonly currentInductive?: string;
 }
 
@@ -456,6 +467,8 @@ function renderExpr(expr: SurfaceExpr, ctx: LeanEmitCtx, mode: ExprMode = "val")
       return "rfl";
     case "Linear":
       return renderLinearTactic(ctx);
+    case "Decide":
+      return `(by ${renderDecideTacticScript(ctx)})`;
     case "Sym":
       return `Eq.symm (${renderExpr(expr.proof, ctx, "val")})`;
     case "Trans":
@@ -520,6 +533,111 @@ function renderLinearTactic(ctx: LeanEmitCtx): string {
   return `(by ${simpList}owl_linear)`;
 }
 
+function substituteTypeExpr(
+  expr: SurfaceExpr,
+  subst: ReadonlyMap<string, SurfaceExpr>,
+): SurfaceExpr {
+  if (expr.tag === "Var") {
+    return subst.get(expr.name) ?? expr;
+  }
+  return expr;
+}
+
+function buildLeanRcasesPattern(
+  rawExpr: SurfaceExpr,
+  ctx: LeanEmitCtx,
+  subst: ReadonlyMap<string, SurfaceExpr>,
+  visiting: ReadonlySet<string>,
+): string | null {
+  const expr = substituteTypeExpr(rawExpr, subst);
+  if (expr.tag === "PrimType") {
+    if (expr.kind === "Unit") return "⟨⟩";
+    if (expr.kind === "Bool") return "(_ | _)";
+    return null;
+  }
+  if (expr.tag === "RecordType") {
+    if (expr.fields.length === 0) return "⟨⟩";
+    const fieldPats = expr.fields.map((f) => {
+      if (isBoolPropExpr(f.ty, ctx) || f.ty.tag === "EqType") return "_";
+      return buildLeanRcasesPattern(f.ty, ctx, subst, visiting) ?? "_";
+    });
+    return `⟨${fieldPats.join(", ")}⟩`;
+  }
+  const sp = unwrapAppChain(expr);
+  const head = sp.head.tag === "UnivInst" ? sp.head.target : sp.head;
+  if (head.tag !== "Var") {
+    return null;
+  }
+  if (visiting.has(head.name)) {
+    return null;
+  }
+  const td = ctx.typeDecls.get(head.name);
+  if (td) {
+    const nextSubst = new Map<string, SurfaceExpr>();
+    for (let i = 0; i < td.params.length && i < sp.args.length; i++) {
+      nextSubst.set(td.params[i]!.name, substituteTypeExpr(sp.args[i]!, subst));
+    }
+    const nextVis = new Set(visiting);
+    nextVis.add(head.name);
+    if (td.body.tag === "RecordLit" && td.body.spread === null) {
+      if (td.body.fields.length === 0) return "⟨⟩";
+      const fieldPats = td.body.fields.map(
+        (f) => buildLeanRcasesPattern(f.val, ctx, nextSubst, nextVis) ?? "_",
+      );
+      return `⟨${fieldPats.join(", ")}⟩`;
+    }
+    return buildLeanRcasesPattern(td.body, ctx, nextSubst, nextVis);
+  }
+  const ed = ctx.enumDecls.get(head.name);
+  if (ed) {
+    if (
+      (ed.targetSort && ed.targetSort.tag === "Sort" && ed.targetSort.level === 0) ||
+      (ed.indices !== undefined && ed.indices.length > 0) ||
+      ed.variants.some((v) => v.returnType !== undefined)
+    ) {
+      return null;
+    }
+    const nextSubst = new Map<string, SurfaceExpr>();
+    for (let i = 0; i < ed.params.length && i < sp.args.length; i++) {
+      nextSubst.set(ed.params[i]!.name, substituteTypeExpr(sp.args[i]!, subst));
+    }
+    const nextVis = new Set(visiting);
+    nextVis.add(head.name);
+    const branchPats = ed.variants.map((v) => {
+      const allParams = [...(v.implicitParams ?? []), ...v.fields];
+      if (allParams.length === 0) return "_";
+      const fpats = allParams.map((fp) => {
+        if (isBoolPropExpr(fp.ty, ctx) || fp.ty.tag === "EqType") return "_";
+        return buildLeanRcasesPattern(fp.ty, ctx, nextSubst, nextVis) ?? "_";
+      });
+      return `⟨${fpats.join(", ")}⟩`;
+    });
+    if (branchPats.length === 0) return "_";
+    if (branchPats.length === 1) return branchPats[0]!;
+    return `(${branchPats.join(" | ")})`;
+  }
+  return null;
+}
+
+function renderDecideTacticScript(ctx: LeanEmitCtx): string {
+  const destructSteps: string[] = [];
+  for (const b of ctx.localBinders) {
+    if (b.isProp) continue;
+    const pat = buildLeanRcasesPattern(b.ty, ctx, new Map(), new Set());
+    if (pat !== null) {
+      destructSteps.push(`(try rcases ${leanIdent(b.name)} with ${pat})`);
+    }
+  }
+  const closeStep =
+    ctx.defNames.length > 0
+      ? `((try simp only [${ctx.defNames.join(", ")}] at *); all_goals (first | rfl | decide | contradiction | owl_linear))`
+      : `(first | rfl | decide | contradiction | owl_linear)`;
+  if (destructSteps.length > 0) {
+    return `${destructSteps.join(" <;> ")} <;> ${closeStep}`;
+  }
+  return closeStep;
+}
+
 function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = "  "): string[] {
   switch (proof.tag) {
     case "Refl":
@@ -537,6 +655,8 @@ function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = " 
       lines.push(`${indent}owl_linear`);
       return lines;
     }
+    case "Decide":
+      return [`${indent}${renderDecideTacticScript(ctx)}`];
     case "Sym":
       return [`${indent}exact Eq.symm (${renderExpr(proof.proof, ctx, "val")})`];
     case "Trans":
@@ -604,17 +724,55 @@ function renderTacticProofBody(proof: SurfaceExpr, ctx: LeanEmitCtx, indent = " 
   }
 }
 
+function isSimpleDataTypeExpr(
+  expr: SurfaceExpr,
+  ctx: LeanEmitCtx,
+  paramNames: ReadonlySet<string>,
+  selfName?: string,
+  insideAppArg = false,
+): boolean {
+  if (expr.tag === "PrimType") {
+    return true;
+  }
+  if (expr.tag === "Var") {
+    if (selfName && expr.name === selfName) {
+      return !insideAppArg;
+    }
+    return paramNames.has(expr.name) || ctx.derivedBeqTypes.has(expr.name);
+  }
+  if (expr.tag === "App") {
+    const sp = unwrapAppChain(expr);
+    if (sp.head.tag !== "Var") return false;
+    const headOk =
+      (selfName !== undefined && sp.head.name === selfName && !insideAppArg) ||
+      ctx.derivedBeqTypes.has(sp.head.name);
+    if (!headOk) return false;
+    return sp.args.every((a) => isSimpleDataTypeExpr(a, ctx, paramNames, selfName, true));
+  }
+  return false;
+}
+
 function renderTypeDecl(decl: Extract<SurfaceDecl, { tag: "TypeDecl" }>, ctx: LeanEmitCtx): string {
+  ctx.typeDecls.set(decl.name, decl);
   const name = leanIdent(decl.name);
   const uSuffix = renderUnivParams(decl.univParams);
   const paramStr = decl.params.map((p) => renderParamBinder(p, ctx)).join(" ");
   const headerPrefix = paramStr ? `${name}${uSuffix} ${paramStr}` : `${name}${uSuffix}`;
+  const paramSet = new Set(decl.params.map((p) => p.name));
+  const canDerive =
+    !ctx.inMutual &&
+    (decl.univParams?.length ?? 0) === 0 &&
+    decl.params.every((p) => p.ty.tag === "Sort" && p.ty.level === 1);
 
   if (decl.body.tag === "RecordLit" && decl.body.spread === null) {
     const f = decl.body.fields;
     const lines = ["@[ext]", `structure ${headerPrefix} where`];
     for (const field of f) {
       lines.push(`  ${leanIdent(field.name)} : ${renderExpr(field.val, ctx, "type")}`);
+    }
+    if (canDerive && f.every((field) => isSimpleDataTypeExpr(field.val, ctx, paramSet, decl.name))) {
+      lines.push("  deriving BEq, DecidableEq");
+      ctx.derivedBeqTypes.add(decl.name);
     }
     return lines.join("\n");
   }
@@ -640,13 +798,21 @@ function renderTypeDecl(decl: Extract<SurfaceDecl, { tag: "TypeDecl" }>, ctx: Le
       const fieldMode: ExprMode = isBoolPropExpr(field.ty, ctx) ? "prop" : "type";
       lines.push(`  ${leanIdent(field.name)} : ${renderExpr(field.ty, ctx, fieldMode)}`);
     }
+    if (canDerive && decl.body.fields.every((field) => isSimpleDataTypeExpr(field.ty, ctx, paramSet, decl.name))) {
+      lines.push("  deriving BEq, DecidableEq");
+      ctx.derivedBeqTypes.add(decl.name);
+    }
     return lines.join("\n");
   }
 
+  if (canDerive && isSimpleDataTypeExpr(decl.body, ctx, paramSet, decl.name)) {
+    ctx.derivedBeqTypes.add(decl.name);
+  }
   return `abbrev ${headerPrefix} := ${renderExpr(decl.body, ctx, "type")}`;
 }
 
 function renderEnumDecl(decl: Extract<SurfaceDecl, { tag: "EnumDecl" }>, ctx: LeanEmitCtx): string {
+  ctx.enumDecls.set(decl.name, decl);
   const name = leanIdent(decl.name);
   ctx.enumNames.add(decl.name);
   ctx.enumNames.add(name);
@@ -710,6 +876,23 @@ function renderEnumDecl(decl: Extract<SurfaceDecl, { tag: "EnumDecl" }>, ctx: Le
     const retStr = v.returnType ? ` : ${renderExpr(v.returnType, enumCtx, "type")}` : "";
     lines.push(`  | ${leanIdent(v.name)}${allFields ? ` ${allFields}` : ""}${retStr}`);
   }
+  const isTypeSort = !decl.targetSort || (decl.targetSort.tag === "Sort" && decl.targetSort.level === 1);
+  const enumParamSet = new Set(paramDecls.map((p) => p.name));
+  const canDeriveEnum =
+    !ctx.inMutual &&
+    isTypeSort &&
+    indexDecls.length === 0 &&
+    (decl.univParams?.length ?? 0) === 0 &&
+    paramDecls.every((p) => p.ty.tag === "Sort" && p.ty.level === 1) &&
+    decl.variants.every((v) =>
+      [...(v.implicitParams ?? []), ...v.fields].every((f) =>
+        isSimpleDataTypeExpr(f.ty, ctx, enumParamSet, decl.name),
+      ),
+    );
+  if (canDeriveEnum) {
+    lines.push("  deriving BEq, DecidableEq");
+    ctx.derivedBeqTypes.add(decl.name);
+  }
   return lines.join("\n");
 }
 
@@ -721,17 +904,24 @@ function renderFnDecl(decl: Extract<SurfaceDecl, { tag: "FnDecl" }>, ctx: LeanEm
   }
   const uSuffix = renderUnivParams(decl.univParams);
   const fnLocalTypes = new Map(ctx.localTypes);
+  const lawBinders: LeanLocalBinderInfo[] = [];
   const paramsStr = decl.params
     .map((p) => {
       const headTy = extractHeadTypeName(p.ty);
       if (headTy) fnLocalTypes.set(p.name, headTy);
+      const isProp = isBoolPropExpr(p.ty, ctx) || p.ty.tag === "EqType" || (p.ty.tag === "BinOp" && p.ty.op === "===");
+      lawBinders.push({ name: p.name, ty: p.ty, isProp });
       const pMode: ExprMode = isBoolPropExpr(p.ty, ctx) ? "prop" : "type";
       const pName = leanIdent(p.name);
       const pTy = renderExpr(p.ty, ctx, pMode);
       return p.implicit ? `{${pName} : ${pTy}}` : `(${pName} : ${pTy})`;
     })
     .join(" ");
-  const bodyCtx: LeanEmitCtx = { ...ctx, localTypes: fnLocalTypes };
+  const bodyCtx: LeanEmitCtx = {
+    ...ctx,
+    localTypes: fnLocalTypes,
+    localBinders: [...ctx.localBinders, ...lawBinders],
+  };
   const retStr = renderExpr(decl.retType, ctx, "type");
   const bodyStr = renderExpr(decl.body, bodyCtx, "val");
   ctx.defNames.push(name);
@@ -742,17 +932,24 @@ function renderLawDecl(decl: Extract<SurfaceDecl, { tag: "LawDecl" }>, ctx: Lean
   const name = leanIdent(decl.name);
   const uSuffix = renderUnivParams(decl.univParams);
   const fnLocalTypes = new Map(ctx.localTypes);
+  const lawBinders: LeanLocalBinderInfo[] = [];
   const paramsStr = decl.params
     .map((p) => {
       const headTy = extractHeadTypeName(p.ty);
       if (headTy) fnLocalTypes.set(p.name, headTy);
+      const isProp = isBoolPropExpr(p.ty, ctx) || p.ty.tag === "EqType" || (p.ty.tag === "BinOp" && p.ty.op === "===");
+      lawBinders.push({ name: p.name, ty: p.ty, isProp });
       const pMode: ExprMode = isBoolPropExpr(p.ty, ctx) ? "prop" : "type";
       const pName = leanIdent(p.name);
       const pTy = renderExpr(p.ty, ctx, pMode);
       return p.implicit ? `{${pName} : ${pTy}}` : `(${pName} : ${pTy})`;
     })
     .join(" ");
-  const bodyCtx: LeanEmitCtx = { ...ctx, localTypes: fnLocalTypes };
+  const bodyCtx: LeanEmitCtx = {
+    ...ctx,
+    localTypes: fnLocalTypes,
+    localBinders: [...ctx.localBinders, ...lawBinders],
+  };
   const goalStr = renderExpr(decl.goal, bodyCtx, "prop");
   const proofLines = renderTacticProofBody(decl.proof, bodyCtx, "  ");
   return `theorem ${name}${uSuffix}${paramsStr ? ` ${paramsStr}` : ""} : ${goalStr} := by\n${proofLines.join("\n")}`;
@@ -803,7 +1000,8 @@ function renderDeclList(
         chunks.push(renderLawDecl(decl, ctx));
         break;
       case "MutualDecl": {
-        const innerChunks = renderDeclList(decl.decls, ctx, importResolver, visitedImports);
+        const mutualCtx: LeanEmitCtx = { ...ctx, inMutual: true };
+        const innerChunks = renderDeclList(decl.decls, mutualCtx, importResolver, visitedImports);
         chunks.push(["mutual", ...innerChunks, "end"].join("\n\n"));
         break;
       }
@@ -838,6 +1036,10 @@ function createEmptyLeanCtx(): LeanEmitCtx {
     defNames: [],
     boolFnNames: new Set(),
     recordTypeNames: new Map(),
+    typeDecls: new Map(),
+    enumDecls: new Map(),
+    derivedBeqTypes: new Set(),
+    localBinders: [],
   };
 }
 

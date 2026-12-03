@@ -10,6 +10,7 @@ import {
 } from "./dts_gen.mts";
 import { loadHooModule, type OwlModuleMeta } from "./module.mts";
 import {
+  applyClosure,
   evalCore,
   makeNeutralVar,
   type GlobalEntry,
@@ -404,6 +405,35 @@ function isBoolTrueEqTypeTs(term: CoreTerm): CoreTerm | null {
   return null;
 }
 
+function isErasedFnReturnForTs(
+  def: GlobalFnDef,
+  fallbackGlobals: GlobalEnv,
+  enumDefs: ReadonlyMap<string, GlobalEnumDef>,
+): boolean {
+  const fnGlobals = def.moduleGlobals ?? fallbackGlobals;
+  const env: Value[] = [];
+  for (let i = 0; i < def.params.length; i++) {
+    const p = def.params[i]!;
+    const domVal = evalCore(env, fnGlobals, p.ty);
+    env.push(makeNeutralVar(i, p.name, domVal));
+  }
+  const retVal = evalCore(env, fnGlobals, def.retType);
+  return retVal.tag === "VSort" || isErasedTsValue(retVal, enumDefs);
+}
+
+function isErasedArgCoreForTs(arg: CoreTerm): boolean {
+  return (
+    arg.tag === "Sort" ||
+    arg.tag === "PrimType" ||
+    arg.tag === "Pi" ||
+    arg.tag === "RecordType" ||
+    arg.tag === "EnumType" ||
+    arg.tag === "EqType" ||
+    arg.tag === "Refl" ||
+    arg.tag === "Proof"
+  );
+}
+
 function compileTsExpr(
   term: CoreTerm,
   env: ReadonlyArray<TsScopeSlot>,
@@ -425,7 +455,15 @@ function compileTsExpr(
     case "Global": {
       const entry = state.globals.get(term.name);
       if (entry?.tag === "Fn") {
-        return state.fnCallName.get(entry.name) ?? entry.name;
+        if (isErasedFnReturnForTs(entry, state.globals, state.enumDefs)) {
+          state.needsErased = true;
+          return "_owlErased";
+        }
+        const callee = state.fnCallName.get(entry.name) ?? entry.name;
+        if (entry.params.length === 0) {
+          return `${callee}()`;
+        }
+        return callee;
       }
       state.needsErased = true;
       return "_owlErased";
@@ -549,6 +587,49 @@ function compileTsExpr(
 
     case "App": {
       const { head, args } = flattenAppSpineTs(term);
+      if (head.tag === "Lam") {
+        let cur: CoreTerm = head;
+        const lamParams: Array<{ readonly name: string; readonly domain: CoreTerm }> = [];
+        let validLam = true;
+        while (lamParams.length < args.length) {
+          if (cur.tag !== "Lam") {
+            validLam = false;
+            break;
+          }
+          lamParams.push({ name: cur.name, domain: cur.domain });
+          cur = cur.body;
+        }
+        if (validLam && cur.tag === "EnumVal") {
+          const ed = resolveTsEnumDef(state.globals, state.enumDefs, cur.enumName);
+          if (ed && ed.sortLevel === 0) {
+            state.needsErased = true;
+            return "_owlErased";
+          }
+          if (!ed || ed.indices.length === 0) {
+            const extEnv: TsScopeSlot[] = [...env];
+            const domValEnv: Value[] = [...valEnv];
+            for (let i = 0; i < args.length; i++) {
+              const lp = lamParams[i]!;
+              const argCore = args[i]!;
+              const domVal = evalCore(domValEnv, state.globals, lp.domain);
+              const nv = makeNeutralVar(env.length + i, lp.name, domVal);
+              domValEnv.push(nv);
+              if (
+                domVal.tag === "VSort" ||
+                domVal.tag === "VEqType" ||
+                isErasedTsValue(domVal, state.enumDefs) ||
+                isErasedArgCoreForTs(argCore)
+              ) {
+                extEnv.push({ kind: "erased", tsExpr: "_owlErased", valType: nv });
+              } else {
+                const argExpr = compileTsExpr(argCore, env, state);
+                extEnv.push({ kind: "runtime", tsExpr: argExpr, valType: nv });
+              }
+            }
+            return compileTsExpr(cur, extEnv, state);
+          }
+        }
+      }
       if (head.tag === "Global") {
         const entry = state.globals.get(head.name);
         if (entry?.tag === "Law") {
@@ -556,12 +637,17 @@ function compileTsExpr(
           return "_owlErased";
         }
         if (entry?.tag === "Fn") {
+          if (isErasedFnReturnForTs(entry, state.globals, state.enumDefs)) {
+            state.needsErased = true;
+            return "_owlErased";
+          }
           const fnGlobals = entry.moduleGlobals ?? state.globals;
           const classified = classifyFnParamsForTs(entry, fnGlobals, state.enumDefs);
           const calleeTsName = state.fnCallName.get(entry.name) ?? entry.name;
           const dataArgs: string[] = [];
           const pEnv: Value[] = [];
-          for (let i = 0; i < entry.params.length && i < args.length; i++) {
+          const appliedCount = Math.min(entry.params.length, args.length);
+          for (let i = 0; i < appliedCount; i++) {
             const p = entry.params[i]!;
             const argCore = args[i]!;
             const pTy = evalCore(pEnv, fnGlobals, p.ty);
@@ -577,13 +663,65 @@ function compileTsExpr(
               pEnv.push(makeNeutralVar(i, p.name, pTy));
             }
           }
-          if (args.length === entry.params.length) {
-            return `${calleeTsName}(${dataArgs.join(", ")})`;
+          if (args.length >= entry.params.length) {
+            let callExpr = `${calleeTsName}(${dataArgs.join(", ")})`;
+            for (let i = entry.params.length; i < args.length; i++) {
+              const extraArg = args[i]!;
+              if (!isErasedArgCoreForTs(extraArg)) {
+                callExpr = `(${callExpr} as (...a: any[]) => any)(${compileTsExpr(extraArg, env, state)})`;
+              }
+            }
+            return callExpr;
           }
+          // Partial application: wrap remaining runtime parameters in curried arrows
+          const remParams: string[] = [];
+          for (let i = args.length; i < entry.params.length; i++) {
+            const p = entry.params[i]!;
+            const pTy = evalCore(pEnv, fnGlobals, p.ty);
+            if (
+              p.ty.tag === "Sort" ||
+              p.isProp ||
+              (p.implicit && !classified.promotedImplicits.has(i)) ||
+              isErasedTsValue(pTy, state.enumDefs)
+            ) {
+              pEnv.push(makeNeutralVar(i, p.name, pTy));
+            } else {
+              const remName = makeFreshTsLocal(p.name, state.usedScopeNames);
+              remParams.push(remName);
+              dataArgs.push(remName);
+              pEnv.push(makeNeutralVar(i, p.name, pTy));
+            }
+          }
+          let bodyExpr = `${calleeTsName}(${dataArgs.join(", ")})`;
+          for (let ri = remParams.length - 1; ri >= 0; ri--) {
+            bodyExpr = `((${remParams[ri]}: any): any => ${bodyExpr})`;
+          }
+          return bodyExpr;
         }
       }
       let curExpr = compileTsExpr(head, env, state);
+      let headPiVal: Value | null = null;
+      if (head.tag === "Var") {
+        const idx = env.length - 1 - head.index;
+        const slot = env[idx];
+        if (slot?.valType.tag === "VNeutral") {
+          headPiVal = slot.valType.ty;
+        } else if (slot) {
+          headPiVal = slot.valType;
+        }
+      }
       for (const a of args) {
+        let piDomainErased = false;
+        if (headPiVal?.tag === "VPi") {
+          const dom = headPiVal.domain;
+          piDomainErased = dom.tag === "VSort" || dom.tag === "VEqType" || isErasedTsValue(dom, state.enumDefs);
+          headPiVal = applyClosure(headPiVal.codomain, makeNeutralVar(env.length, headPiVal.name, dom));
+        } else {
+          headPiVal = null;
+        }
+        if (piDomainErased || isErasedArgCoreForTs(a)) {
+          continue;
+        }
         curExpr = `(${curExpr} as (...a: any[]) => any)(${compileTsExpr(a, env, state)})`;
       }
       return curExpr;
@@ -591,7 +729,7 @@ function compileTsExpr(
 
     case "Lam": {
       const domVal = evalCore(valEnv, state.globals, term.domain);
-      if (domVal.tag === "VSort" || domVal.tag === "VEqType") {
+      if (domVal.tag === "VSort" || domVal.tag === "VEqType" || isErasedTsValue(domVal, state.enumDefs)) {
         return compileTsExpr(
           term.body,
           [...env, { kind: "erased", tsExpr: "_owlErased", valType: makeNeutralVar(env.length, term.name, domVal) }],

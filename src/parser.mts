@@ -821,8 +821,18 @@ class Parser {
           return { tag: "Linear", span: tok.span };
         case "by": {
           this.advance();
-          this.expect("Keyword", "linear");
-          return { tag: "Linear", span: tok.span };
+          if (this.match("Keyword", "linear")) {
+            return { tag: "Linear", span: tok.span };
+          }
+          if (this.match("Ident", "decide")) {
+            return { tag: "Decide", span: tok.span };
+          }
+          throw new OwlError(
+            "Parser",
+            `Expected 'linear' or 'decide' after 'by', got '${this.peek().text}'`,
+            this.source,
+            this.peek().span,
+          );
         }
         case "sym": {
           this.advance();

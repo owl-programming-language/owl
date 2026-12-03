@@ -2,7 +2,7 @@
 
 > **The Owl Programming Language** — inline verified CIC guardrails and proof-erased pellets for TypeScript and Go, with optional Lean 4 cross-verification.
 
-- **Kernel**: Pure TypeScript Full CIC engine (universal polymorphism `Sort(u)`/`max`/`imax`, indexed inductive families & GADTs, strict positivity, structural termination, `Prop` proof irrelevance & erasure, piecewise linear arithmetic counterexample solver with total Euclidean `/` & `%` on `Nat`/`Int`).
+- **Kernel**: Pure TypeScript Full CIC engine (universal polymorphism `Sort(u)`/`max`/`imax`, indexed inductive families & GADTs, strict positivity, structural termination, `Prop` proof irrelevance & erasure, piecewise linear arithmetic counterexample solver `by linear` with total Euclidean `/` & `%` on `Nat`/`Int`, and finite-domain symbolic trace solver `by decide`).
 - **Zero-Drift Host Integration**: Write `.hoo` modules or embed `hoo(\`...\`)` directly inside TypeScript and `hooInline(\`...\`)` directly inside Go.
 - **Proof-Carrying Runtime Gates**: Erased proofs project into opaque TypeScript `OwlProof` brands and unexported Go `<Fn>Proof` tokens guarded by `.check()` / `Check<Fn>()`. Supports both fixed-width checked Go arithmetic (`uint64`/`int64`) and arbitrary-precision `math/big` (`*big.Int`) mode (`//go:bigint`, `--go-bigint`).
 - **Zero-Hook Pellets & Multi-Runtime**: Cast standalone `*_hoo.gen.mts` TypeScript pellets (`owl cast --ts`) for Node, Bun, Deno, and bundlers — or import `.hoo` directly via `--import @owl-lang/owl/register` (Node 24) or `--preload @owl-lang/owl/register` (Bun 1.3+).

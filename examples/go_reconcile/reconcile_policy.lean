@@ -17,6 +17,7 @@ inductive ReconcileState : Type where
   | Active (retriesLeft : Nat)
   | Completed
   | ReviewRequired
+  deriving BEq, DecidableEq
 
 def statePotential (s : ReconcileState) : Nat :=
   (match s with
@@ -41,15 +42,15 @@ def onVerifiedSuccess (s : ReconcileState) : ReconcileState :=
 theorem failure_strictly_decreases_potential (r : Nat) : ((statePotential (onFailureOrLeaseExpired (ReconcileState.Active r))) < (statePotential (ReconcileState.Active r))) := by
   cases r with
   | zero =>
-    first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | omega | decide)
+    first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | simp | omega | decide)
   | succ _ =>
     try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *
     owl_linear
 
 theorem exhausted_escalates_to_review : ((onFailureOrLeaseExpired (ReconcileState.Active 0)) = ReconcileState.ReviewRequired) := by
-  first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | omega | decide)
+  first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | simp | omega | decide)
 
 theorem terminal_states_are_absorbing : ((onFailureOrLeaseExpired ReconcileState.ReviewRequired) = ReconcileState.ReviewRequired) := by
-  first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | omega | decide)
+  first | rfl | ((try simp only [statePotential, onFailureOrLeaseExpired, onVerifiedSuccess] at *); first | rfl | simp | omega | decide)
 
 end OwlExport
