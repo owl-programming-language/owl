@@ -41,7 +41,7 @@ function readCliVersion(): string {
     if (parent === dir) break;
     dir = parent;
   }
-  return "0.2.1";
+  return "0.2.2";
 }
 
 function printHelp(): void {
