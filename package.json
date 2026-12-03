@@ -57,7 +57,7 @@
   },
   "scripts": {
     "build": "node scripts/build_npm.mts",
-    "prepack": "pnpm run build",
+    "prepack": "node scripts/build_npm.mts",
     "typecheck": "tsc --noEmit && tsc -p editors/vscode/tsconfig.json --noEmit",
     "test": "node --test 'test/**/*.test.mts'",
     "hoo:dts": "node scripts/gen_hoo_dts.mts",
