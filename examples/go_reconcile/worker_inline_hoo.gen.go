@@ -7,6 +7,9 @@
 
 package reconcile
 
+type _owlSort_worker_inline struct{}
+func (_owlSort_worker_inline) _owlHasErasedType() {}
+
 func _owlNatSub_worker_inline(a, b uint64) uint64 {
 	if a > b {
 		return a - b
@@ -35,6 +38,7 @@ func _owl_allocateVerifyBudget(remainingMs uint64, minReserveMs uint64) BudgetSp
 }
 
 type AllocateVerifyBudgetProof struct {
+	_owlBrand_allocateVerifyBudget [0]struct{}
 	_owlVerifiedByKernel bool
 	_arg0 uint64
 	_arg1 uint64
@@ -64,6 +68,9 @@ func TryAllocateVerifyBudget(remainingMs uint64, minReserveMs uint64) (BudgetSpl
 }
 
 func HandleAttemptOutcome(state ReconcileState, verifiedSuccess bool) ReconcileState {
+	if !(func() bool { switch v := any(state).(type) { case ReconcileStateActive: _ = v; return true; case ReconcileStateCompleted: _ = v; return true; case ReconcileStateReviewRequired: _ = v; return true; default: return false } }()) {
+		panic("[Owl Runtime Guard] argument invariant failed for HandleAttemptOutcome")
+	}
 	if verifiedSuccess {
 	  return OnVerifiedSuccess(state)
 	}

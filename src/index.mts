@@ -56,11 +56,13 @@ import {
   getHooTsOutPath,
   type HooToTsCompileResult,
 } from "./ts_gen.mts";
-import type { HooModule, InferTypes, OwlProof } from "./ts_types.mts";
+import { OWL_TYPE_MAP } from "./ts_types.mts";
+import type { HooModule, InferTypes, OwlPhantom, OwlProof } from "./ts_types.mts";
 
 export {
   DEFAULT_ROOST_TOML,
   OWL_META,
+  OWL_TYPE_MAP,
   OwlError,
   analyzeGoInlineRegions,
   compileGoInlineFileToGo,
@@ -100,6 +102,7 @@ export {
   type LeanVerifyResult,
   type LoadedRoost,
   type OwlModuleMeta,
+  type OwlPhantom,
   type OwlProof,
   type RoostConfig,
 };

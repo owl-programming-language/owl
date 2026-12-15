@@ -1,4 +1,4 @@
-import { hoo } from "../src/index.mts";
+import { hoo, type InferTypes } from "../src/index.mts";
 
 const Escrow = hoo(`
   type Wallet = {
@@ -58,7 +58,7 @@ const Escrow = hoo(`
   }
 `);
 
-type Wallet = (typeof Escrow)["$types"]["Wallet"];
+type Wallet = InferTypes<typeof Escrow>["Wallet"];
 
 async function confirmReceiptApi(wallet: Wallet, amount: bigint, fee: bigint): Promise<Wallet> {
   // 1. Acquire runtime proof token via automatically generated guard
