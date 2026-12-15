@@ -127,7 +127,8 @@ test("standalone .hoo compiles Option(T) and List(T) to idiomatic Go 1.18+ gener
   assert.match(optRes.goCode, /type UnwrapSomeProof\[T any\] struct/);
   assert.match(optRes.goCode, /func CheckUnwrapSome\[T any\]\(opt Option\[T\]\) \(UnwrapSomeProof\[T\], bool\)/);
   assert.match(optRes.goCode, /func TryUnwrapSome\[T any\]\(opt Option\[T\]\) \(T, bool\)/);
-  assert.match(optRes.goCode, /reflect\.DeepEqual\(prf\._arg0, opt\)/);
+  assert.match(optRes.goCode, /_owlEqual_option_hoo\(prf\._arg0, opt\)/);
+  assert.match(optRes.goCode, /reflect\.DeepEqual\(a, b\)/);
 
   const listRes = compileHooFileToGo(path.resolve("std/list.hoo"), {
     packageName: "stdlist",

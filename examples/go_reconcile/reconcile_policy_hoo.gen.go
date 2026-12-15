@@ -10,6 +10,9 @@ package reconcile
 
 import "math/bits"
 
+type _owlSort_reconcile_policy_hoo struct{}
+func (_owlSort_reconcile_policy_hoo) _owlHasErasedType() {}
+
 func _owlNatAdd_reconcile_policy_hoo(a, b uint64) uint64 {
 	sum, carry := bits.Add64(a, b, 0)
 	if carry != 0 {
@@ -37,6 +40,9 @@ func (ReconcileStateReviewRequired) isReconcileState() {}
 func NewReconcileStateReviewRequired() ReconcileState { return ReconcileStateReviewRequired{} }
 
 func StatePotential(s ReconcileState) uint64 {
+	if !(func() bool { switch v := any(s).(type) { case ReconcileStateActive: _ = v; return true; case ReconcileStateCompleted: _ = v; return true; case ReconcileStateReviewRequired: _ = v; return true; default: return false } }()) {
+		panic("[Owl Runtime Guard] argument invariant failed for StatePotential")
+	}
 	switch sv := (s).(type) {
 	case ReconcileStateActive:
 	  r := sv.RetriesLeft
@@ -51,6 +57,9 @@ func StatePotential(s ReconcileState) uint64 {
 }
 
 func OnFailureOrLeaseExpired(s ReconcileState) ReconcileState {
+	if !(func() bool { switch v := any(s).(type) { case ReconcileStateActive: _ = v; return true; case ReconcileStateCompleted: _ = v; return true; case ReconcileStateReviewRequired: _ = v; return true; default: return false } }()) {
+		panic("[Owl Runtime Guard] argument invariant failed for OnFailureOrLeaseExpired")
+	}
 	switch sv := (s).(type) {
 	case ReconcileStateActive:
 	  r := sv.RetriesLeft
@@ -70,6 +79,9 @@ func OnFailureOrLeaseExpired(s ReconcileState) ReconcileState {
 }
 
 func OnVerifiedSuccess(s ReconcileState) ReconcileState {
+	if !(func() bool { switch v := any(s).(type) { case ReconcileStateActive: _ = v; return true; case ReconcileStateCompleted: _ = v; return true; case ReconcileStateReviewRequired: _ = v; return true; default: return false } }()) {
+		panic("[Owl Runtime Guard] argument invariant failed for OnVerifiedSuccess")
+	}
 	switch (s).(type) {
 	case ReconcileStateActive:
 	  return ReconcileStateCompleted{}

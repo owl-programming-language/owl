@@ -97,6 +97,7 @@ export type SurfaceExpr =
       readonly tag: "App";
       readonly fn: SurfaceExpr;
       readonly arg: SurfaceExpr;
+      readonly emptyCall?: boolean;
       readonly span?: Span;
     }
   | {
@@ -276,7 +277,7 @@ export interface CoreMatchCase {
 
 export type CoreTerm =
   | { readonly tag: "Var"; readonly index: number; readonly debugName?: string }
-  | { readonly tag: "Global"; readonly name: string; readonly univArgs?: ReadonlyArray<LevelExpr> }
+  | { readonly tag: "Global"; readonly name: string; readonly declId?: string; readonly univArgs?: ReadonlyArray<LevelExpr> }
   | { readonly tag: "Sort"; readonly level: number; readonly levelExpr?: LevelExpr }
   | { readonly tag: "PrimType"; readonly kind: PrimKind }
   | { readonly tag: "Lit"; readonly lit: CoreLit }
@@ -312,7 +313,13 @@ export type CoreTerm =
     }
   | {
       readonly tag: "RecordLit";
-      readonly fields: ReadonlyArray<{ readonly name: string; readonly val: CoreTerm; readonly erased?: boolean }>;
+      readonly fields: ReadonlyArray<{
+        readonly name: string;
+        readonly val: CoreTerm;
+        readonly proofTy?: CoreTerm;
+        readonly erased?: boolean;
+        readonly typeErased?: boolean;
+      }>;
     }
   | { readonly tag: "Field"; readonly target: CoreTerm; readonly field: string }
   | {

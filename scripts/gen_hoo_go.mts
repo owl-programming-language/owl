@@ -70,9 +70,10 @@ function collectDirTargets(
         }
       } else if (
         entry.name.endsWith(".go") &&
-        !entry.name.endsWith("_hoo.gen.go") &&
-        !entry.name.endsWith("_inline_hoo.gen.go") &&
-        entry.name !== "hoo_inline.gen.go"
+        !/_hoo\.gen(?:_[A-Za-z0-9_]+)*\.go$/.test(entry.name) &&
+        !/_inline_hoo(?:_[A-Za-z0-9_]+)*\.gen(?:_[A-Za-z0-9_]+)*\.go$/.test(entry.name) &&
+        entry.name !== "hoo_inline.gen.go" &&
+        !/^hoo_inline(?:_.+)?\.gen_test\.go$/.test(entry.name)
       ) {
         const src = fs.readFileSync(full, "utf8");
         if (extractHooRegions(src, { language: "go" }).length > 0) {

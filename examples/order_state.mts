@@ -1,4 +1,4 @@
-import { hoo } from "../src/index.mts";
+import { hoo, type InferTypes } from "../src/index.mts";
 
 const OrderMachine = hoo(`
   enum OrderStatus {
@@ -71,7 +71,7 @@ const OrderMachine = hoo(`
   }
 `);
 
-type OrderStatus = (typeof OrderMachine)["$types"]["OrderStatus"];
+type OrderStatus = InferTypes<typeof OrderMachine>["OrderStatus"];
 
 const paid: OrderStatus = OrderMachine.OrderStatus.Paid(19900n);
 const shipped = OrderMachine.shipOrder.try(paid, "SF-2026-8888");

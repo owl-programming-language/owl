@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hoo, inspectHoo, OwlError } from "../src/index.mts";
+import { hoo, inspectHoo, OwlError, type InferTypes } from "../src/index.mts";
 
 test("Step A: dependent Sigma-records & { x: T | P } refinement types with runtime proof erasure", () => {
   const Mod = hoo(`
@@ -33,8 +33,8 @@ test("Step A: dependent Sigma-records & { x: T | P } refinement types with runti
     }
   `);
 
-  type PosNat = (typeof Mod)["$types"]["PosNat"];
-  type BoundedWallet = (typeof Mod)["$types"]["BoundedWallet"];
+  type PosNat = InferTypes<typeof Mod>["PosNat"];
+  type BoundedWallet = InferTypes<typeof Mod>["BoundedWallet"];
 
   const p1 = Mod.makePos.try(3n);
   const p2 = Mod.makePos.try(5n);

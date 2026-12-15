@@ -63,10 +63,10 @@ function isGoDoc(doc: TextDocument): boolean {
 }
 
 function isGeneratedGoDoc(doc: TextDocument): boolean {
+  const base = doc.uri.slice(doc.uri.lastIndexOf("/") + 1);
   return (
-    doc.uri.endsWith("_hoo.gen.go") ||
-    doc.uri.endsWith("_inline_hoo.gen.go") ||
-    doc.uri.endsWith("/hoo_inline.gen.go")
+    /_(?:inline_)?hoo(?:_[A-Za-z0-9_]+)*\.gen(?:_[A-Za-z0-9_]+)*\.go$/.test(base) ||
+    /^hoo_inline(?:_[A-Za-z0-9_]+)?\.gen(?:_test)?\.go$/.test(base)
   );
 }
 
@@ -253,7 +253,7 @@ function buildCheckOptionsForRegion(
       } catch (err) {
         if (err instanceof OwlError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
-        throw new OwlError("Module", `Failed to import '${spec}': ${msg}`, region.code, span);
+        throw new OwlError("Module", `Failed to import '${spec}': ${msg}`, region.cookedCode ?? region.code, span);
       }
     },
   };
@@ -282,7 +282,7 @@ function getOrAnalyzeDocument(doc: TextDocument): CachedDoc {
   const localModules = new Map<string, ImportedModuleInfo>();
   const analyzed: AnalyzedRegion[] = rawRegions.map((region) => {
     const checkOptions = buildCheckOptionsForRegion(doc, region, localModules);
-    const analysis = analyzeHoo(region.code, checkOptions, doc.uri);
+    const analysis = analyzeHoo(region.cookedCode ?? region.code, checkOptions, doc.uri);
     if (region.bindingName) {
       localModules.set(
         region.bindingName,
@@ -553,7 +553,7 @@ connection.onCompletion((params): CompletionItem[] => {
   }
   const checkOptions = buildCheckOptionsForRegion(doc, region, localModules);
   const innerOffset = docOffset - region.startOffset;
-  const items = completeHoo(region.code, innerOffset, checkOptions);
+  const items = completeHoo(region.cookedCode ?? region.code, innerOffset, checkOptions);
   return items.map((item) => ({
     label: item.label,
     kind: mapCompletionKind(item.kind),

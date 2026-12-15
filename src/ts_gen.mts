@@ -1053,6 +1053,21 @@ export function generateHooTs(meta: OwlModuleMeta, hooFilePath: string): string 
   const { checked } = meta;
   const indexImport = findOwlTypesImport(hooFilePath);
   const { exportedSet, namedEnumTypes, helperEnums } = collectModuleEnumTypes(checked);
+  const namedAliasIdents = new Map<string, string>();
+  for (const name of checked.declOrder) {
+    const entry = checked.globals.get(name);
+    if (entry?.tag === "TypeAlias") {
+      namedAliasIdents.set(name, name);
+      if (entry.declId !== undefined) namedAliasIdents.set(entry.declId, name);
+    }
+  }
+  const forbiddenTpNames = new Set<string>([
+    ...checked.declOrder,
+    "$Types",
+    "$types",
+    "__owlMeta",
+    "_default",
+  ]);
 
   const reachable = new Set<string>();
   const visitedBodies = new Set<string>();
@@ -1120,8 +1135,9 @@ export function generateHooTs(meta: OwlModuleMeta, hooFilePath: string): string 
     const rendered = renderEnumTypeAliasDef(
       tsName,
       def,
-      exportedSet,
+      namedAliasIdents,
       namedEnumTypes,
+      forbiddenTpNames,
       checked.globals,
       checked.enumDefs,
     );
@@ -1187,7 +1203,7 @@ export function generateHooTs(meta: OwlModuleMeta, hooFilePath: string): string 
       } else {
         const tsParam = makeFreshTsLocal(p.name, usedScopeNames);
         const tsTy = exportName
-          ? renderCoreType(p.ty, env, localTypeNames, exportedSet, namedEnumTypes, fnGlobals, checked.enumDefs)
+          ? renderCoreType(p.ty, env, localTypeNames, namedAliasIdents, namedEnumTypes, fnGlobals, checked.enumDefs)
           : "any";
         const nv = makeNeutralVar(i, p.name, domVal);
         env.push(nv);
@@ -1211,7 +1227,7 @@ export function generateHooTs(meta: OwlModuleMeta, hooFilePath: string): string 
     }
 
     const retTs = exportName
-      ? renderCoreType(fnDef.retType, env, localTypeNames, exportedSet, namedEnumTypes, fnGlobals, checked.enumDefs)
+      ? renderCoreType(fnDef.retType, env, localTypeNames, namedAliasIdents, namedEnumTypes, fnGlobals, checked.enumDefs)
       : "any";
     const tpClause = typeParams.length > 0 ? `<${typeParams.join(", ")}>` : "";
     const arrowTpClause = typeParams.length > 0 ? `<${typeParams.join(", ")},>` : "";
@@ -1348,10 +1364,10 @@ export function generateHooTs(meta: OwlModuleMeta, hooFilePath: string): string 
 
     if (entry.tag === "TypeAlias") {
       typeEntries.push(name);
-      const rendered = renderValueType(entry.value, new Map(), namedEnumTypes, checked.globals, checked.enumDefs, 0);
+      const rendered = renderValueType(entry.value, new Map(), namedEnumTypes, namedAliasIdents, checked.globals, checked.enumDefs, 0);
       declChunks.push(`export type ${name} = ${rendered};`, "");
     } else if (entry.tag === "Enum") {
-      const renderedEnum = renderEnumTypeAliasDef(name, entry, exportedSet, namedEnumTypes, checked.globals, checked.enumDefs);
+      const renderedEnum = renderEnumTypeAliasDef(name, entry, namedAliasIdents, namedEnumTypes, forbiddenTpNames, checked.globals, checked.enumDefs);
       const { enumEnv, enumLocalTypeNames, enumTpNames, unionDef } = renderedEnum;
       if (enumTpNames.length === 0) {
         typeEntries.push(name);
@@ -1382,7 +1398,7 @@ export function generateHooTs(meta: OwlModuleMeta, hooFilePath: string): string 
           if (!f.implicit && !f.isProp && fVal.tag !== "VEqType") {
             renderedFields.push({
               name: f.name,
-              tsTy: renderCoreType(f.ty, curEnv, enumLocalTypeNames, exportedSet, namedEnumTypes, checked.globals, checked.enumDefs),
+              tsTy: renderCoreType(f.ty, curEnv, enumLocalTypeNames, namedAliasIdents, namedEnumTypes, checked.globals, checked.enumDefs),
               isPropOrSort: false,
             });
           }

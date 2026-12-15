@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hoo } from "../src/index.mts";
+import { hoo, type InferTypes } from "../src/index.mts";
 
 const Ledger = hoo(`
   enum OrderStatus {
@@ -37,8 +37,8 @@ const Ledger = hoo(`
   }
 `);
 
-type Account = (typeof Ledger)["$types"]["Account"];
-type OrderStatus = (typeof Ledger)["$types"]["OrderStatus"];
+type Account = InferTypes<typeof Ledger>["Account"];
+type OrderStatus = InferTypes<typeof Ledger>["OrderStatus"];
 
 test("TypeScript 7 static projection & runtime proof guard enforcement", () => {
   const acc: Account = { balance: 500n };

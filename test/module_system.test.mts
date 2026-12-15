@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { analyzeHoo, completeHoo, findHoverAtOffset } from "../src/analysis.mts";
 import { generateHooDts } from "../src/dts_gen.mts";
-import { hoo, OwlError, OWL_META } from "../src/index.mts";
+import { hoo, OwlError, OWL_META, type InferTypes } from "../src/index.mts";
 import { extractHooRegions, extractTsImports } from "../src/lsp/regions.mts";
 import { loadHooModule } from "../src/module.mts";
 import { registerHooLoader } from "../src/register.mts";
@@ -126,7 +126,7 @@ test("inline hoo({ Dep }, ...) supports use and qualified Dep.Member with TS 7 t
     }
   `);
 
-  type Wallet = (typeof Base)["$types"]["Wallet"];
+  type Wallet = InferTypes<typeof Base>["Wallet"];
   const w: Wallet = { buyer: 50n, escrow: 300n };
   const res = Consumer.moveTwice.try(w, 100n, 50n);
   assert.deepEqual(res, { buyer: 200n, escrow: 150n });

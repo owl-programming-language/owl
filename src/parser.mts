@@ -17,6 +17,7 @@ class Parser {
   private readonly tokens: ReadonlyArray<Token>;
   private readonly source: string;
   private pos = 0;
+  private stopAtGt = 0;
 
   constructor(source: string, tokens: ReadonlyArray<Token>) {
     this.source = source;
@@ -134,7 +135,11 @@ class Parser {
     const tok = this.peek();
     if (tok.kind === "Number") {
       this.advance();
-      base = { tag: "Lit", value: Number(tok.text) };
+      const parsedLevel = Number(tok.text);
+      if (!Number.isSafeInteger(parsedLevel) || parsedLevel < 0) {
+        throw new OwlError("Parser", `Universe level '${tok.text}' exceeds exact integer range`, this.source, tok.span);
+      }
+      base = { tag: "Lit", value: parsedLevel };
     } else if (tok.kind === "Ident") {
       this.advance();
       if ((tok.text === "max" || tok.text === "imax") && this.match("LParen")) {
@@ -151,9 +156,13 @@ class Parser {
     }
     while (this.match("Plus")) {
       const nTok = this.expect("Number");
-      base = addOffset(base, Number(nTok.text));
+      const parsedOffset = Number(nTok.text);
+      if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0) {
+        throw new OwlError("Parser", `Universe level offset '${nTok.text}' exceeds exact integer range`, this.source, nTok.span);
+      }
+      base = addOffset(base, parsedOffset);
     }
-    return normalizeLevel(base);
+    return base;
   }
 
   private parseMutualDecl(): SurfaceDecl {
@@ -632,7 +641,11 @@ class Parser {
       else if (this.match("Le")) op = "<=";
       else if (this.match("Lt")) op = "<";
       else if (this.match("Ge")) op = ">=";
-      else if (this.match("Gt")) op = ">";
+      else if (this.is("Gt")) {
+        if (this.stopAtGt > 0) break;
+        this.advance();
+        op = ">";
+      }
 
       if (op === null) {
         break;
@@ -699,11 +712,17 @@ class Parser {
     while (true) {
       if (this.match("LParen")) {
         const args: SurfaceExpr[] = [];
-        while (!this.is("RParen") && !this.is("EOF")) {
-          args.push(this.parseExpr());
-          if (!this.match("Comma")) {
-            break;
+        const savedStopAtGt = this.stopAtGt;
+        this.stopAtGt = 0;
+        try {
+          while (!this.is("RParen") && !this.is("EOF")) {
+            args.push(this.parseExpr());
+            if (!this.match("Comma")) {
+              break;
+            }
           }
+        } finally {
+          this.stopAtGt = savedStopAtGt;
         }
         this.expect("RParen");
         if (args.length === 0) {
@@ -711,6 +730,7 @@ class Parser {
             tag: "App",
             fn: expr,
             arg: { tag: "UnitLit", span: expr.span },
+            emptyCall: true,
             span: expr.span,
           };
         } else {
@@ -786,7 +806,7 @@ class Parser {
           if (this.match("LParen")) {
             const inner = this.parseLevelExpr();
             this.expect("RParen");
-            const shifted = normalizeLevel(addOffset(inner, 1));
+            const shifted = addOffset(inner, 1);
             if (shifted.tag === "Lit") {
               return { tag: "Sort", level: shifted.value, span: tok.span };
             }
@@ -804,7 +824,14 @@ class Parser {
         case "Eq": {
           this.advance();
           this.expect("Lt");
-          const ty = this.parseExpr();
+          const savedStopAtGt = this.stopAtGt;
+          this.stopAtGt = savedStopAtGt + 1;
+          let ty: SurfaceExpr;
+          try {
+            ty = this.parseExpr();
+          } finally {
+            this.stopAtGt = savedStopAtGt;
+          }
           this.expect("Gt");
           this.expect("LParen");
           const left = this.parseExpr();
@@ -903,7 +930,14 @@ class Parser {
       if (this.match("RParen")) {
         return { tag: "UnitLit", span: tok.span };
       }
-      const inner = this.parseExpr();
+      const savedStopAtGt = this.stopAtGt;
+      this.stopAtGt = 0;
+      let inner: SurfaceExpr;
+      try {
+        inner = this.parseExpr();
+      } finally {
+        this.stopAtGt = savedStopAtGt;
+      }
       this.expect("RParen");
       return inner;
     }
@@ -922,10 +956,19 @@ class Parser {
 
   private parseIf(): SurfaceExpr {
     const start = this.expect("Keyword", "if");
-    const cond = this.parseExpr();
-    const thenBranch = this.parseBlock();
-    this.expect("Keyword", "else");
-    const elseBranch = this.is("Keyword", "if") ? this.parseIf() : this.parseBlock();
+    const savedStopAtGt = this.stopAtGt;
+    this.stopAtGt = 0;
+    let cond: SurfaceExpr;
+    let thenBranch: SurfaceExpr;
+    let elseBranch: SurfaceExpr;
+    try {
+      cond = this.parseExpr();
+      thenBranch = this.parseBlock();
+      this.expect("Keyword", "else");
+      elseBranch = this.is("Keyword", "if") ? this.parseIf() : this.parseBlock();
+    } finally {
+      this.stopAtGt = savedStopAtGt;
+    }
     return { tag: "If", cond, thenBranch, elseBranch, span: start.span };
   }
 
